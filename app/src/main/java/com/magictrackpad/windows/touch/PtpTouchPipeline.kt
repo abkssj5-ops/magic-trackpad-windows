@@ -85,7 +85,8 @@ data class PtpProcessResult(
     val usbFrame: UsbTouchFrame? = null,
     val isCritical: Boolean = false,
     val hapticEvents: List<HapticEvent> = emptyList(),
-    val gestureHint: ActiveGestureHint = ActiveGestureHint.IDLE
+    val gestureHint: ActiveGestureHint = ActiveGestureHint.IDLE,
+    val toggleKeyboardRequested: Boolean = false
 )
 
 /**
@@ -433,20 +434,27 @@ class PtpTouchPipeline(
                     }
                 }
 
-                // Fire crisp Taptic confirmation when a clean 1-finger or 2-finger tap completes
+                // Fire crisp Taptic confirmation when a clean 1F/2F tap completes, or summon Flat Keyboard on 3F quick tap
+                var toggleKeyboard = false
                 if (activeContacts.isEmpty()) {
                     val durationMs = (eventTimeMs - sessionStartMs).coerceAtLeast(0L)
-                    if (settings.tapHapticsEnabled && !sessionHadClick) {
+                    if (!sessionHadClick) {
                         if (sessionMaxConfidentFingers == 1 &&
                             durationMs <= TAP_1F_MAX_DURATION_MS &&
                             sessionMaxTravelMm <= TAP_1F_MAX_TRAVEL_MM
                         ) {
-                            haptics.add(HapticEvent.TAP_1_FINGER)
+                            if (settings.tapHapticsEnabled) haptics.add(HapticEvent.TAP_1_FINGER)
                         } else if (sessionMaxConfidentFingers == 2 &&
                             durationMs <= TAP_2F_MAX_DURATION_MS &&
                             sessionMaxTravelMm <= TAP_2F_MAX_TRAVEL_MM
                         ) {
-                            haptics.add(HapticEvent.TAP_2_FINGER)
+                            if (settings.tapHapticsEnabled) haptics.add(HapticEvent.TAP_2_FINGER)
+                        } else if (sessionMaxConfidentFingers == 3 &&
+                            durationMs <= 270L &&
+                            sessionMaxTravelMm <= 6.5f
+                        ) {
+                            toggleKeyboard = true
+                            if (settings.gestureHapticsEnabled) haptics.add(HapticEvent.GESTURE_3_FINGER)
                         }
                     }
                     scrollDetentAccumMm = 0f
@@ -463,7 +471,8 @@ class PtpTouchPipeline(
                     usbFrame = releaseUsbFrame,
                     isCritical = true,
                     hapticEvents = haptics,
-                    gestureHint = hint
+                    gestureHint = hint,
+                    toggleKeyboardRequested = toggleKeyboard
                 )
             }
 

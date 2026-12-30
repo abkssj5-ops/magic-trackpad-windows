@@ -11,8 +11,15 @@ public enum WireEventKind : byte
     Up = 4,
     Cancel = 5,
     ClickOnly = 6,
-    Heartbeat = 7
+    Heartbeat = 7,
+    KeyEvent = 8
 }
+
+public readonly record struct WireKeyEvent(
+    byte Action,        // 0 = UnicodeChar, 1 = VirtualKeyTap
+    byte ModifierMask,  // bit0=Ctrl, bit1=Shift, bit2=Alt, bit3=Win
+    ushort Code
+);
 
 public readonly record struct WireContact(
     byte ContactId,
@@ -28,7 +35,8 @@ public readonly record struct WireTouchFrame(
     bool RightButtonDown,
     long TimestampMs,
     ushort Sequence,
-    WireContact[] Contacts
+    WireContact[] Contacts,
+    WireKeyEvent KeyEvent = default
 );
 
 /// <summary>
@@ -53,11 +61,30 @@ public static class MtpProtocol
         }
 
         var kind = (WireEventKind)buf[4];
+        long tsMs = BinaryPrimitives.ReadInt64LittleEndian(buf.Slice(8, 8));
+        ushort seq = BinaryPrimitives.ReadUInt16LittleEndian(buf.Slice(46, 2));
+
+        if (kind == WireEventKind.KeyEvent)
+        {
+            byte keyAction = buf[5];
+            byte modMask = buf[6];
+            ushort code = BinaryPrimitives.ReadUInt16LittleEndian(buf.Slice(16, 2));
+            frame = new WireTouchFrame(
+                kind,
+                LeftButtonDown: false,
+                RightButtonDown: false,
+                TimestampMs: tsMs,
+                Sequence: seq,
+                Contacts: Array.Empty<WireContact>(),
+                KeyEvent: new WireKeyEvent(keyAction, modMask, code)
+            );
+            return true;
+        }
+
         int count = Math.Clamp(buf[5], (byte)0, (byte)5);
         byte flags = buf[6];
         bool leftDown = (flags & 0x01) != 0;
         bool rightDown = (flags & 0x02) != 0;
-        long tsMs = BinaryPrimitives.ReadInt64LittleEndian(buf.Slice(8, 8));
 
         var contacts = new WireContact[count];
         for (int i = 0; i < count; i++)
@@ -72,7 +99,6 @@ public static class MtpProtocol
             contacts[i] = new WireContact(id, confidence, tipSwitch, xHundredthMm / 100f, yHundredthMm / 100f);
         }
 
-        ushort seq = BinaryPrimitives.ReadUInt16LittleEndian(buf.Slice(46, 2));
         frame = new WireTouchFrame(kind, leftDown, rightDown, tsMs, seq, contacts);
         return true;
     }

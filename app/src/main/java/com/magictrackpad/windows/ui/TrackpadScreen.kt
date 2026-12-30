@@ -21,6 +21,7 @@ import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.rounded.Bluetooth
 import androidx.compose.material.icons.rounded.BluetoothConnected
+import androidx.compose.material.icons.rounded.Keyboard
 import androidx.compose.material.icons.rounded.Settings
 import androidx.compose.material.icons.rounded.TouchApp
 import androidx.compose.material.icons.rounded.Usb
@@ -57,8 +58,10 @@ import com.magictrackpad.windows.hid.TrackpadSettings
 import com.magictrackpad.windows.hid.TransportMode
 import com.magictrackpad.windows.touch.ActiveGestureHint
 import com.magictrackpad.windows.touch.HapticEngine
+import com.magictrackpad.windows.touch.HapticEvent
 import com.magictrackpad.windows.touch.MagicTrackpadSurfaceView
 import com.magictrackpad.windows.touch.VisualTouchPoint
+import com.magictrackpad.windows.usb.UsbMtpProtocol
 import com.magictrackpad.windows.usb.UsbTurboClient
 import com.magictrackpad.windows.usb.UsbTurboState
 
@@ -80,6 +83,7 @@ fun TrackpadScreen(
     var gestureHint by remember { mutableStateOf(ActiveGestureHint.IDLE) }
     var leftClickPressed by remember { mutableStateOf(false) }
     var rightClickPressed by remember { mutableStateOf(false) }
+    var keyboardVisible by remember { mutableStateOf(false) }
 
     val isDarkSurface = settings.surfaceTheme == SurfaceTheme.SPACE_BLACK
     val outerBezelColor = if (isDarkSurface) Color(0xFF060709) else Color(0xFFBFC4CF)
@@ -123,6 +127,9 @@ fun TrackpadScreen(
                         onClickBarStateChanged = { left, right ->
                             leftClickPressed = left
                             rightClickPressed = right
+                        },
+                        onToggleKeyboard = {
+                            keyboardVisible = !keyboardVisible
                         }
                     ).also {
                         it.applySettings(settings)
@@ -244,60 +251,82 @@ fun TrackpadScreen(
                         onOpenConnectSheet()
                     }
                 },
+                keyboardVisible = keyboardVisible,
+                onKeyboardToggle = { keyboardVisible = !keyboardVisible },
                 onSettingsClick = onOpenSettingsSheet
             )
 
-            // Passive visual Split Clickpad Bar (touches pass straight through to MagicTrackpadSurfaceView for zero ACTION_CANCEL!)
-            Row(
-                modifier = Modifier
-                    .align(Alignment.BottomCenter)
-                    .padding(bottom = 10.dp)
-                    .width(290.dp)
-                    .height(34.dp)
-                    .clip(RoundedCornerShape(18.dp))
-                    .background(if (isDarkSurface) Color(0x16FFFFFF) else Color(0x20181C24))
-                    .border(1.dp, glassBorderColor, RoundedCornerShape(18.dp)),
-                verticalAlignment = Alignment.CenterVertically
-            ) {
-                Box(
+            // Passive visual Split Clickpad Bar (hidden while Flat Keyboard is open)
+            if (!keyboardVisible) {
+                Row(
                     modifier = Modifier
-                        .weight(1.35f)
-                        .fillMaxHeight()
-                        .background(if (leftClickPressed) Color(0x444C9AFF) else Color.Transparent),
-                    contentAlignment = Alignment.Center
+                        .align(Alignment.BottomCenter)
+                        .padding(bottom = 10.dp)
+                        .width(290.dp)
+                        .height(34.dp)
+                        .clip(RoundedCornerShape(18.dp))
+                        .background(if (isDarkSurface) Color(0x16FFFFFF) else Color(0x20181C24))
+                        .border(1.dp, glassBorderColor, RoundedCornerShape(18.dp)),
+                    verticalAlignment = Alignment.CenterVertically
                 ) {
-                    Text(
-                        text = if (leftClickPressed) "CLICK HELD" else "LEFT CLICK",
-                        fontSize = 10.sp,
-                        letterSpacing = 1.2.sp,
-                        fontWeight = FontWeight.SemiBold,
-                        color = if (leftClickPressed) Color(0xFF93C5FD) else subtleLabelColor
-                    )
-                }
+                    Box(
+                        modifier = Modifier
+                            .weight(1.35f)
+                            .fillMaxHeight()
+                            .background(if (leftClickPressed) Color(0x444C9AFF) else Color.Transparent),
+                        contentAlignment = Alignment.Center
+                    ) {
+                        Text(
+                            text = if (leftClickPressed) "CLICK HELD" else "LEFT CLICK",
+                            fontSize = 10.sp,
+                            letterSpacing = 1.2.sp,
+                            fontWeight = FontWeight.SemiBold,
+                            color = if (leftClickPressed) Color(0xFF93C5FD) else subtleLabelColor
+                        )
+                    }
 
-                Box(
-                    modifier = Modifier
-                        .width(1.dp)
-                        .height(18.dp)
-                        .background(glassBorderColor)
-                )
-
-                Box(
-                    modifier = Modifier
-                        .weight(1f)
-                        .fillMaxHeight()
-                        .background(if (rightClickPressed) Color(0x444C9AFF) else Color.Transparent),
-                    contentAlignment = Alignment.Center
-                ) {
-                    Text(
-                        text = if (rightClickPressed) "RIGHT HELD" else "RIGHT CLICK",
-                        fontSize = 10.sp,
-                        letterSpacing = 1.1.sp,
-                        fontWeight = FontWeight.SemiBold,
-                        color = if (rightClickPressed) Color(0xFF93C5FD) else subtleLabelColor
+                    Box(
+                        modifier = Modifier
+                            .width(1.dp)
+                            .height(18.dp)
+                            .background(glassBorderColor)
                     )
+
+                    Box(
+                        modifier = Modifier
+                            .weight(1f)
+                            .fillMaxHeight()
+                            .background(if (rightClickPressed) Color(0x444C9AFF) else Color.Transparent),
+                        contentAlignment = Alignment.Center
+                    ) {
+                        Text(
+                            text = if (rightClickPressed) "RIGHT HELD" else "RIGHT CLICK",
+                            fontSize = 10.sp,
+                            letterSpacing = 1.1.sp,
+                            fontWeight = FontWeight.SemiBold,
+                            color = if (rightClickPressed) Color(0xFF93C5FD) else subtleLabelColor
+                        )
+                    }
                 }
             }
+
+            // Ultra-Flat 2-Layer Minimal Keyboard Prototype (summoned/dismissed by 3-finger tap!)
+            FlatKeyboardOverlay(
+                visible = keyboardVisible,
+                theme = settings.surfaceTheme,
+                isUsbConnected = usbState.isConnected,
+                onDismiss = { keyboardVisible = false },
+                onKeyChar = { ch, modMask ->
+                    usbTurboClient.sendKeyEvent(UsbMtpProtocol.KEY_ACTION_UNICODE, modMask, ch.code)
+                },
+                onVirtualKey = { vk, modMask ->
+                    usbTurboClient.sendKeyEvent(UsbMtpProtocol.KEY_ACTION_VIRTUAL_KEY, modMask, vk)
+                },
+                onKeyHaptic = {
+                    hapticEngine.play(HapticEvent.TAP_1_FINGER, settings.hapticIntensity)
+                },
+                modifier = Modifier.align(Alignment.BottomCenter)
+            )
         }
     }
 }
@@ -311,6 +340,8 @@ private fun StatusControlPill(
     gestureHint: ActiveGestureHint,
     permissionsGranted: Boolean,
     onBluetoothClick: () -> Unit,
+    keyboardVisible: Boolean,
+    onKeyboardToggle: () -> Unit,
     onSettingsClick: () -> Unit
 ) {
     val isUsb = transportMode == TransportMode.USB_TURBO
@@ -454,6 +485,18 @@ private fun StatusControlPill(
                         fontSize = 11.sp
                     )
                 }
+            }
+
+            IconButton(
+                onClick = onKeyboardToggle,
+                modifier = Modifier.size(30.dp)
+            ) {
+                Icon(
+                    imageVector = Icons.Rounded.Keyboard,
+                    contentDescription = "Toggle Flat Keyboard (or 3-finger tap)",
+                    tint = if (keyboardVisible) Color(0xFF60A5FA) else Color(0xFFD1D5DB),
+                    modifier = Modifier.size(17.dp)
+                )
             }
 
             IconButton(

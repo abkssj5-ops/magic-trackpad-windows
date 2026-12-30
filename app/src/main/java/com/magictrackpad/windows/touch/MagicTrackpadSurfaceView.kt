@@ -30,7 +30,8 @@ class MagicTrackpadSurfaceView(
     private val hapticEngine: HapticEngine,
     private val onVisualTouchesChanged: (List<VisualTouchPoint>) -> Unit,
     private val onGestureHintChanged: (ActiveGestureHint) -> Unit,
-    private val onClickBarStateChanged: (leftPressed: Boolean, rightPressed: Boolean) -> Unit
+    private val onClickBarStateChanged: (leftPressed: Boolean, rightPressed: Boolean) -> Unit,
+    private val onToggleKeyboard: () -> Unit
 ) : View(context) {
 
     private val pipeline = PtpTouchPipeline()
@@ -241,6 +242,9 @@ class MagicTrackpadSurfaceView(
 
         playHaptics(result.hapticEvents)
         onGestureHintChanged(result.gestureHint)
+        if (result.toggleKeyboardRequested) {
+            onToggleKeyboard()
+        }
 
         if (settings.showTouchRipples) {
             onVisualTouchesChanged(pipeline.getVisualPoints(w, h))
@@ -272,6 +276,9 @@ class MagicTrackpadSurfaceView(
 
         playHaptics(result.hapticEvents)
         onGestureHintChanged(result.gestureHint)
+        if (result.toggleKeyboardRequested) {
+            onToggleKeyboard()
+        }
         onVisualTouchesChanged(pipeline.getVisualPoints(width.toFloat(), height.toFloat()))
     }
 

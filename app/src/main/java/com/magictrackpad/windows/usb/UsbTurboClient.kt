@@ -60,6 +60,41 @@ object UsbMtpProtocol {
     const val TCP_PORT = 39482
     const val DISCOVERY_UDP_PORT = 39483
 
+    const val KEY_ACTION_UNICODE: Byte = 0
+    const val KEY_ACTION_VIRTUAL_KEY: Byte = 1
+
+    const val MOD_CTRL: Int = 0x01
+    const val MOD_SHIFT: Int = 0x02
+    const val MOD_ALT: Int = 0x04
+    const val MOD_WIN: Int = 0x08
+
+    fun encodeKeyFrame(
+        action: Byte,
+        modifierMask: Int,
+        code: Int,
+        timestampMs: Long,
+        sequence: Int,
+        out: ByteArray = ByteArray(FRAME_SIZE)
+    ): ByteArray {
+        require(out.size == FRAME_SIZE)
+        out.fill(0)
+        out[0] = 0x4D
+        out[1] = 0x54
+        out[2] = 0x50
+        out[3] = 0x31
+        out[4] = 8 // KeyEvent
+        out[5] = action
+        out[6] = (modifierMask and 0xFF).toByte()
+        for (i in 0 until 8) {
+            out[8 + i] = ((timestampMs ushr (8 * i)) and 0xFFL).toByte()
+        }
+        out[16] = (code and 0xFF).toByte()
+        out[17] = ((code ushr 8) and 0xFF).toByte()
+        out[46] = (sequence and 0xFF).toByte()
+        out[47] = ((sequence ushr 8) and 0xFF).toByte()
+        return out
+    }
+
     fun encodeFrame(
         frame: UsbTouchFrame,
         sequence: Int,
@@ -280,6 +315,22 @@ class UsbTurboClient {
     }
 
     fun isConnected(): Boolean = outputStream != null && socket?.isConnected == true
+
+    fun sendKeyEvent(action: Byte, modifierMask: Int, code: Int) {
+        if (outputStream == null) return
+        val nowMs = SystemClock.uptimeMillis()
+        txHandler.post {
+            val out = outputStream ?: return@post
+            try {
+                val seq = seqCounter.incrementAndGet() and 0xFFFF
+                val bytes = UsbMtpProtocol.encodeKeyFrame(action, modifierMask, code, nowMs, seq, txBuffer)
+                out.write(bytes)
+                out.flush()
+            } catch (e: Exception) {
+                Log.w(TAG, "USB key stream error: ${e.message}")
+            }
+        }
+    }
 
     fun sendTouchFrame(frame: UsbTouchFrame) {
         if (outputStream == null) return

@@ -88,6 +88,12 @@ public sealed class AppleTrackpadEngine : IDisposable
         {
             if (frame.Kind == WireEventKind.Heartbeat) return;
 
+            if (frame.Kind == WireEventKind.KeyEvent)
+            {
+                HandleKeyEvent(frame.KeyEvent);
+                return;
+            }
+
             // Physical Clickpad button transitions ALWAYS apply cleanly (never dropped by touch Cancel)
             HandlePhysicalButtons(frame.LeftButtonDown, frame.RightButtonDown);
 
@@ -250,8 +256,8 @@ public sealed class AppleTrackpadEngine : IDisposable
                     }
                     else if (_sessionMaxFingers == 3 && durationMs <= 260 && _sessionTotalTravelMm <= 6.5f)
                     {
-                        Win32Input.MiddleClick();
-                        CurrentGestureLabel = "3F Middle-Click";
+                        // 3-finger quick tap toggles the Flat 2-Layer Keyboard on the phone
+                        CurrentGestureLabel = "3F Keyboard";
                     }
                     else if (_sessionMaxFingers >= 4 && durationMs <= 290 && _sessionTotalTravelMm <= 8.0f)
                     {
@@ -586,6 +592,29 @@ public sealed class AppleTrackpadEngine : IDisposable
             }
         }
         return n > 0 ? (sx / n, sy / n) : (0f, 0f);
+    }
+
+    private void HandleKeyEvent(in WireKeyEvent key)
+    {
+        if (key.Action == 0)
+        {
+            char ch = (char)key.Code;
+            if (key.ModifierMask != 0 && ch is >= 'a' and <= 'z' or >= 'A' and <= 'Z' or >= '0' and <= '9')
+            {
+                ushort vk = (ushort)char.ToUpperInvariant(ch);
+                Win32Input.SendVirtualKeyWithModifiers(vk, key.ModifierMask);
+            }
+            else
+            {
+                Win32Input.SendUnicodeChar(ch);
+            }
+            CurrentGestureLabel = $"Key '{ch}'";
+        }
+        else if (key.Action == 1)
+        {
+            Win32Input.SendVirtualKeyWithModifiers(key.Code, key.ModifierMask);
+            CurrentGestureLabel = $"Key VK 0x{key.Code:X2}";
+        }
     }
 
     private void HandlePhysicalButtons(bool leftDown, bool rightDown)

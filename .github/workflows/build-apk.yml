@@ -75,17 +75,17 @@ jobs:
           name: MagicTrackpad-Receiver-Win64
           path: release-assets
 
-      - name: Publish GitHub Release v1.2.1
+      - name: Publish GitHub Release v1.3.0
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         run: |
-          cp release-assets/app-debug.apk MagicTrackpad-Windows-v1.2.1.apk
-          cp release-assets/MagicTrackpadReceiver.exe MagicTrackpad-Receiver-Win64-v1.2.1.exe
-          if gh release view v1.2.1 -R "${{ github.repository }}" >/dev/null 2>&1; then
-            gh release upload v1.2.1 MagicTrackpad-Windows-v1.2.1.apk MagicTrackpad-Receiver-Win64-v1.2.1.exe -R "${{ github.repository }}" --clobber
+          cp release-assets/app-debug.apk MagicTrackpad-Windows-v1.3.0.apk
+          cp release-assets/MagicTrackpadReceiver.exe MagicTrackpad-Receiver-Win64-v1.3.0.exe
+          if gh release view v1.3.0 -R "${{ github.repository }}" >/dev/null 2>&1; then
+            gh release upload v1.3.0 MagicTrackpad-Windows-v1.3.0.apk MagicTrackpad-Receiver-Win64-v1.3.0.exe -R "${{ github.repository }}" --clobber
           else
-            gh release create v1.2.1 MagicTrackpad-Windows-v1.2.1.apk MagicTrackpad-Receiver-Win64-v1.2.1.exe \
+            gh release create v1.3.0 MagicTrackpad-Windows-v1.3.0.apk MagicTrackpad-Receiver-Win64-v1.3.0.exe \
               -R "${{ github.repository }}" \
-              --title "Magic Trackpad for Windows v1.2.1 (Precision Accuracy + Text Select & Drag Fix)" \
-              --notes "Fixes cursor accuracy (smoothed EMA velocity + calibrated 5.6 px/mm sniper curve), unifies Clickpad thumb hold + index finger drag inside one Android touch stream (zero ACTION_CANCEL), enables macOS 3-Finger Drag by default with 220ms reposition grace window, and fixes double-tap-and-drag."
+              --title "Magic Trackpad for Windows v1.3.0 (3-Finger Flat 2-Layer Keyboard Prototype)" \
+              --notes "Adds ultra-flat 2-layer Apple Magic Keyboard prototype summoned/dismissed with a 3-finger quick tap (keeping the top ~44% live as a trackpad while typing), minimal uncluttered Layer 1 + Numbers/Nav/Sticky-Modifiers/Shortcuts on Layer 2, and real Windows Unicode/VK injection over USB 120Hz Turbo."
           fi

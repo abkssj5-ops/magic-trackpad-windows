@@ -194,6 +194,39 @@ class PtpTouchPipelineTest {
     }
 
     @Test
+    fun threeFingerQuickTapTogglesFlatKeyboardWhileThreeFingerDragDoesNot() {
+        val pipeline = PtpTouchPipeline(
+            TrackpadSettings(smoothing = SmoothingLevel.RAW, edgeGuardPercent = 0f)
+        )
+        val f1 = RawPointer(1, 700f, 500f, 40f, 0.05f)
+        val f2 = RawPointer(2, 950f, 500f, 40f, 0.05f)
+        val f3 = RawPointer(3, 1200f, 500f, 40f, 0.05f)
+
+        pipeline.processPtpEvent(PointerEventKind.DOWN, 1, listOf(f1), 2000f, 1000f, 1000L)
+        pipeline.processPtpEvent(PointerEventKind.POINTER_DOWN, 2, listOf(f1, f2), 2000f, 1000f, 1010L)
+        pipeline.processPtpEvent(PointerEventKind.POINTER_DOWN, 3, listOf(f1, f2, f3), 2000f, 1000f, 1020L)
+
+        // Quick 3-finger lift (< 270ms, 0 travel) -> MUST toggle keyboard
+        val tapRes = pipeline.processPtpEvent(PointerEventKind.UP, 1, listOf(f1), 2000f, 1000f, 1120L)
+        assertTrue("3-finger quick tap should toggle Flat Keyboard", tapRes.toggleKeyboardRequested)
+
+        // 3-finger drag (moves > 15 mm) -> MUST NOT toggle keyboard
+        pipeline.processPtpEvent(PointerEventKind.DOWN, 1, listOf(f1), 2000f, 1000f, 2000L)
+        pipeline.processPtpEvent(PointerEventKind.POINTER_DOWN, 2, listOf(f1, f2), 2000f, 1000f, 2010L)
+        pipeline.processPtpEvent(PointerEventKind.POINTER_DOWN, 3, listOf(f1, f2, f3), 2000f, 1000f, 2020L)
+        pipeline.processPtpEvent(
+            PointerEventKind.MOVE,
+            1,
+            listOf(f1.copy(xPx = 1050f), f2.copy(xPx = 1300f), f3.copy(xPx = 1550f)),
+            2000f,
+            1000f,
+            2080L
+        )
+        val dragUpRes = pipeline.processPtpEvent(PointerEventKind.UP, 1, listOf(f1.copy(xPx = 1050f)), 2000f, 1000f, 2120L)
+        assertFalse("3-finger drag must NOT accidentally toggle keyboard", dragUpRes.toggleKeyboardRequested)
+    }
+
+    @Test
     fun scanTimeStrictlyIncreasesEvenWhenHardwareTimestampsCollide() {
         val pipeline = PtpTouchPipeline()
         val t1 = pipeline.nextMonotonicScanTimeMs(5000L)
