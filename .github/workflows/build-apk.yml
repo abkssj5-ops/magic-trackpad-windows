@@ -40,11 +40,11 @@ jobs:
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         run: |
-          cp app/build/outputs/apk/debug/app-debug.apk MagicTrackpad-Windows-v1.1.0.apk
-          if gh release view v1.1.0 >/dev/null 2>&1; then
-            gh release upload v1.1.0 MagicTrackpad-Windows-v1.1.0.apk --clobber
+          cp app/build/outputs/apk/debug/app-debug.apk MagicTrackpad-Windows-v1.1.1.apk
+          if gh release view v1.1.1 >/dev/null 2>&1; then
+            gh release upload v1.1.1 MagicTrackpad-Windows-v1.1.1.apk --clobber
           else
-            gh release create v1.1.0 MagicTrackpad-Windows-v1.1.0.apk \
-              --title "Magic Trackpad for Windows v1.1.0" \
-              --notes "95%+ Magic Trackpad feel upgrade: single-slot coalesced 90Hz BT TX, millimeter One-Euro filter with resting deadband, hardware MotionEvent timestamps & history ingestion, S22 Ultra curved-edge bezel guard, zero phantom clicks, full Samsung One UI USAGE_TOUCH Taptic haptics (1F/2F/3F/4F + scroll detents), split Left/Right Clickpad bar, and auto-reconnect."
+            gh release create v1.1.1 MagicTrackpad-Windows-v1.1.1.apk \
+              --title "Magic Trackpad for Windows v1.1.1" \
+              --notes "Dramatically stronger Samsung S22 Ultra Taptic haptics: switches from whisper-quiet PRIMITIVE_TICK/USAGE_TOUCH to full-cycle LRA pulses with VibrationAttributes.USAGE_HARDWARE_FEEDBACK + Max (Turbo) preset."
           fi

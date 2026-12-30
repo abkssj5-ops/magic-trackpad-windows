@@ -19,8 +19,8 @@ class SettingsStore(context: Context) {
         }.getOrDefault(SmoothingLevel.MAGIC)
 
         val hapticIntensity = runCatching {
-            HapticIntensity.valueOf(prefs.getString("haptic_intensity", HapticIntensity.CRISP.name)!!)
-        }.getOrDefault(HapticIntensity.CRISP)
+            HapticIntensity.valueOf(prefs.getString("haptic_intensity", HapticIntensity.STRONG.name)!!)
+        }.getOrDefault(HapticIntensity.STRONG)
 
         val theme = runCatching {
             SurfaceTheme.valueOf(prefs.getString("surface_theme", SurfaceTheme.SPACE_BLACK.name)!!)

@@ -76,13 +76,14 @@ enum class SmoothingLevel(
 }
 
 /**
- * Taptic vibration strength preset calibrated for Android LRA linear motors (e.g., S22 Ultra).
+ * Taptic vibration strength preset calibrated for Android X-axis LRA motors (e.g., S22 Ultra).
  */
 enum class HapticIntensity(val label: String, val scale: Float) {
     OFF("Off", 0f),
-    SUBTLE("Subtle", 0.55f),
-    CRISP("Crisp (Magic)", 0.85f),
-    STRONG("Strong", 1.0f)
+    SUBTLE("Light", 0.65f),
+    CRISP("Crisp", 0.90f),
+    STRONG("Strong (Magic)", 1.05f),
+    MAX("Max (Turbo)", 1.30f)
 }
 
 /**
@@ -98,7 +99,7 @@ enum class SurfaceTheme(val label: String) {
  */
 data class TrackpadSettings(
     val smoothing: SmoothingLevel = SmoothingLevel.MAGIC,
-    val hapticIntensity: HapticIntensity = HapticIntensity.CRISP,
+    val hapticIntensity: HapticIntensity = HapticIntensity.STRONG,
     val tapHapticsEnabled: Boolean = true,
     val gestureHapticsEnabled: Boolean = true,
     val scrollDetentsEnabled: Boolean = true,

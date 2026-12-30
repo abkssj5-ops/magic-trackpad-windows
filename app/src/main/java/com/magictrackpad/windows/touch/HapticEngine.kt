@@ -25,12 +25,15 @@ enum class HapticEvent {
 }
 
 /**
- * Apple Taptic Engine–inspired haptic engine tuned for flagship Android X-axis
- * linear resonant actuators (such as Samsung Galaxy S22 Ultra / Pixel / OnePlus).
+ * High-definition Apple Taptic–inspired haptic engine calibrated for Android X-axis
+ * linear resonant actuators (especially Samsung Galaxy S22/S23/S24 Ultra).
  *
- * CRITICAL ANDROID 13+ / SAMSUNG ONE UI FIX:
- * Passing [VibrationAttributes.USAGE_TOUCH] ensures tactile feedback is NOT muted
- * when the phone is in Silent / Vibrate / DND mode or under One UI notification muting.
+ * WHY v1.1.1 FEELS DRAMATICALLY STRONGER ON SAMSUNG ONE UI:
+ *  1. Uses [VibrationAttributes.USAGE_HARDWARE_FEEDBACK] on Android 13+ (API 33+) instead of
+ *     USAGE_TOUCH — prevents Samsung One UI's low "Touch interactions" slider from muting clicks.
+ *  2. Uses calibrated multi-cycle [VibrationEffect.createOneShot] / [VibrationEffect.createWaveform]
+ *     pulses (10–26 ms at full 180–255 LRA drive) instead of PRIMITIVE_TICK (which Samsung HALs
+ *     render as a ~2 ms blip too short to excite the X-axis LRA mass through glass).
  */
 class HapticEngine(context: Context) {
 
@@ -42,26 +45,14 @@ class HapticEngine(context: Context) {
         context.getSystemService(Context.VIBRATOR_SERVICE) as? Vibrator
     }
 
-    private val touchAttributes: VibrationAttributes? =
+    private val hardwareAttributes: VibrationAttributes? =
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
             VibrationAttributes.Builder()
-                .setUsage(VibrationAttributes.USAGE_TOUCH)
+                .setUsage(VibrationAttributes.USAGE_HARDWARE_FEEDBACK)
                 .build()
         } else {
             null
         }
-
-    private val supportsClickPrimitive: Boolean =
-        Build.VERSION.SDK_INT >= Build.VERSION_CODES.R &&
-            vibrator?.areAllPrimitivesSupported(VibrationEffect.Composition.PRIMITIVE_CLICK) == true
-
-    private val supportsTickPrimitive: Boolean =
-        Build.VERSION.SDK_INT >= Build.VERSION_CODES.R &&
-            vibrator?.areAllPrimitivesSupported(VibrationEffect.Composition.PRIMITIVE_TICK) == true
-
-    private val supportsThudPrimitive: Boolean =
-        Build.VERSION.SDK_INT >= Build.VERSION_CODES.S &&
-            vibrator?.areAllPrimitivesSupported(VibrationEffect.Composition.PRIMITIVE_THUD) == true
 
     private val supportsAmplitudeControl: Boolean =
         vibrator?.hasAmplitudeControl() == true
@@ -83,156 +74,114 @@ class HapticEngine(context: Context) {
     }
 
     /**
-     * Crisp ultra-light tick confirming a 1-finger tap-to-click.
+     * Crisp, unmistakable mechanical click confirming a 1-finger tap-to-click.
      */
-    fun tap1Finger(scale: Float = 0.85f) {
-        val effect = if (supportsTickPrimitive && Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
-            VibrationEffect.startComposition()
-                .addPrimitive(VibrationEffect.Composition.PRIMITIVE_TICK, (0.65f * scale).coerceIn(0.15f, 1f))
-                .compose()
-        } else {
-            oneShot(durationMs = 9L, amplitude = (145 * scale).roundToInt())
-        }
-        vibrateTouch(effect)
+    fun tap1Finger(scale: Float = 1.0f) {
+        val dur = scaledDuration(16L, scale)
+        val amp = scaledAmplitude(220, scale)
+        vibrateHardware(oneShot(dur, amp))
     }
 
     /**
-     * Distinct rapid double micro-tick confirming a 2-finger right-click tap.
+     * Distinct snappy double-click confirming a 2-finger right-click tap.
      */
-    fun tap2Finger(scale: Float = 0.85f) {
-        val effect = if (supportsClickPrimitive && Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
-            val s = (0.75f * scale).coerceIn(0.2f, 1f)
-            VibrationEffect.startComposition()
-                .addPrimitive(VibrationEffect.Composition.PRIMITIVE_TICK, s)
-                .addPrimitive(VibrationEffect.Composition.PRIMITIVE_CLICK, s, 28)
-                .compose()
-        } else {
-            val amp = (175 * scale).roundToInt().coerceIn(40, 255)
-            VibrationEffect.createWaveform(
-                longArrayOf(0L, 10L, 26L, 12L),
-                intArrayOf(0, amp, 0, amp),
-                -1
+    fun tap2Finger(scale: Float = 1.0f) {
+        val d1 = scaledDuration(15L, scale)
+        val d2 = scaledDuration(18L, scale)
+        val a1 = scaledAmplitude(225, scale)
+        val a2 = scaledAmplitude(255, scale)
+        vibrateHardware(
+            waveform(
+                timings = longArrayOf(0L, d1, 30L, d2),
+                amplitudes = intArrayOf(0, a1, 0, a2)
             )
-        }
-        vibrateTouch(effect)
+        )
     }
 
     /**
-     * Solid confirmation pulse when 3-finger gesture mode locks in (Task View / Switch Apps).
+     * Solid tactile thump when 3-finger gesture locks in (Task View / Switch Apps).
      */
-    fun gesture3Finger(scale: Float = 0.85f) {
-        val effect = if (supportsThudPrimitive && Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
-            VibrationEffect.startComposition()
-                .addPrimitive(VibrationEffect.Composition.PRIMITIVE_THUD, (0.80f * scale).coerceIn(0.2f, 1f))
-                .compose()
-        } else if (supportsClickPrimitive && Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
-            VibrationEffect.startComposition()
-                .addPrimitive(VibrationEffect.Composition.PRIMITIVE_CLICK, (0.80f * scale).coerceIn(0.2f, 1f))
-                .compose()
-        } else {
-            oneShot(durationMs = 15L, amplitude = (190 * scale).roundToInt())
-        }
-        vibrateTouch(effect)
+    fun gesture3Finger(scale: Float = 1.0f) {
+        val dur = scaledDuration(24L, scale)
+        val amp = scaledAmplitude(245, scale)
+        vibrateHardware(oneShot(dur, amp))
     }
 
     /**
-     * Distinct double-thump when 4-finger gesture engages (Switch Virtual Desktops).
+     * Distinct heavy double-thump when 4-finger gesture locks in (Switch Virtual Desktops).
      */
-    fun gesture4Finger(scale: Float = 0.85f) {
-        val effect = if (supportsClickPrimitive && Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
-            val s = (0.85f * scale).coerceIn(0.25f, 1f)
-            VibrationEffect.startComposition()
-                .addPrimitive(VibrationEffect.Composition.PRIMITIVE_CLICK, s)
-                .addPrimitive(VibrationEffect.Composition.PRIMITIVE_CLICK, s, 34)
-                .compose()
-        } else {
-            val amp = (210 * scale).roundToInt().coerceIn(60, 255)
-            VibrationEffect.createWaveform(
-                longArrayOf(0L, 12L, 30L, 14L),
-                intArrayOf(0, amp, 0, amp),
-                -1
+    fun gesture4Finger(scale: Float = 1.0f) {
+        val d1 = scaledDuration(20L, scale)
+        val d2 = scaledDuration(24L, scale)
+        val a1 = scaledAmplitude(245, scale)
+        val a2 = scaledAmplitude(255, scale)
+        vibrateHardware(
+            waveform(
+                timings = longArrayOf(0L, d1, 34L, d2),
+                amplitudes = intArrayOf(0, a1, 0, a2)
             )
-        }
-        vibrateTouch(effect)
+        )
     }
 
     /**
-     * Delicate tactile wheel detent during 2-finger scrolling.
+     * Crisp tactile scroll-wheel detent during 2-finger scrolling.
      */
-    fun scrollDetent(scale: Float = 0.85f) {
-        val effect = if (supportsTickPrimitive && Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
-            VibrationEffect.startComposition()
-                .addPrimitive(VibrationEffect.Composition.PRIMITIVE_TICK, (0.28f * scale).coerceIn(0.10f, 0.55f))
-                .compose()
-        } else {
-            oneShot(durationMs = 5L, amplitude = (65 * scale).roundToInt())
-        }
-        vibrateTouch(effect)
+    fun scrollDetent(scale: Float = 1.0f) {
+        val dur = scaledDuration(11L, scale)
+        val amp = scaledAmplitude(175, scale)
+        vibrateHardware(oneShot(dur, amp))
     }
 
     /**
-     * Sharp mechanical Clickpad press-down feel.
+     * Solid mechanical Clickpad press-down snap.
      */
-    fun clickDown(scale: Float = 0.85f) {
-        val effect = if (supportsClickPrimitive && Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
-            VibrationEffect.startComposition()
-                .addPrimitive(VibrationEffect.Composition.PRIMITIVE_CLICK, (0.95f * scale).coerceIn(0.25f, 1f))
-                .compose()
-        } else {
-            oneShot(durationMs = 14L, amplitude = (225 * scale).roundToInt())
-        }
-        vibrateTouch(effect)
+    fun clickDown(scale: Float = 1.0f) {
+        val dur = scaledDuration(22L, scale)
+        val amp = scaledAmplitude(255, scale)
+        vibrateHardware(oneShot(dur, amp))
     }
 
     /**
-     * Softer mechanical Clickpad release tick (Apple Force Touch two-stage release).
+     * Clean snap-back release tick (Apple Force Touch two-stage release feel).
      */
-    fun clickRelease(scale: Float = 0.85f) {
-        val effect = if (supportsTickPrimitive && Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
-            VibrationEffect.startComposition()
-                .addPrimitive(VibrationEffect.Composition.PRIMITIVE_TICK, (0.52f * scale).coerceIn(0.15f, 0.85f))
-                .compose()
-        } else {
-            oneShot(durationMs = 7L, amplitude = (115 * scale).roundToInt())
-        }
-        vibrateTouch(effect)
+    fun clickRelease(scale: Float = 1.0f) {
+        val dur = scaledDuration(14L, scale)
+        val amp = scaledAmplitude(195, scale)
+        vibrateHardware(oneShot(dur, amp))
     }
 
     /**
-     * Deeper Force Click confirmation.
+     * Deep Force Click confirmation.
      */
-    fun forceClick(scale: Float = 0.85f) {
-        val effect = if (supportsClickPrimitive && Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
-            VibrationEffect.startComposition()
-                .addPrimitive(VibrationEffect.Composition.PRIMITIVE_CLICK, scale.coerceIn(0.35f, 1f))
-                .compose()
-        } else {
-            oneShot(durationMs = 18L, amplitude = (255 * scale).roundToInt())
-        }
-        vibrateTouch(effect)
+    fun forceClick(scale: Float = 1.0f) {
+        val dur = scaledDuration(28L, scale)
+        val amp = scaledAmplitude(255, scale)
+        vibrateHardware(oneShot(dur, amp))
     }
 
     /**
-     * Play a quick tactile sample from Settings so the user immediately feels the selected strength.
+     * Play a clear Click-Down + Release-Up sample from Settings so you immediately feel the strength.
      */
     fun testTapticSample(intensity: HapticIntensity) {
         if (intensity == HapticIntensity.OFF) return
         val scale = intensity.scale
-        val effect = if (supportsClickPrimitive && supportsTickPrimitive && Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
-            VibrationEffect.startComposition()
-                .addPrimitive(VibrationEffect.Composition.PRIMITIVE_CLICK, (0.90f * scale).coerceIn(0.25f, 1f))
-                .addPrimitive(VibrationEffect.Composition.PRIMITIVE_TICK, (0.55f * scale).coerceIn(0.15f, 0.8f), 75)
-                .compose()
-        } else {
-            val amp = (220 * scale).roundToInt().coerceIn(50, 255)
-            VibrationEffect.createWaveform(
-                longArrayOf(0L, 14L, 65L, 8L),
-                intArrayOf(0, amp, 0, (amp * 0.55f).roundToInt()),
-                -1
+        val dDown = scaledDuration(22L, scale)
+        val dUp = scaledDuration(14L, scale)
+        val aDown = scaledAmplitude(255, scale)
+        val aUp = scaledAmplitude(195, scale)
+        vibrateHardware(
+            waveform(
+                timings = longArrayOf(0L, dDown, 75L, dUp),
+                amplitudes = intArrayOf(0, aDown, 0, aUp)
             )
-        }
-        vibrateTouch(effect)
+        )
     }
+
+    private fun scaledDuration(baseMs: Long, scale: Float): Long =
+        (baseMs * scale.coerceIn(0.55f, 1.40f)).roundToInt().toLong().coerceIn(8L, 45L)
+
+    private fun scaledAmplitude(baseAmp: Int, scale: Float): Int =
+        (baseAmp * scale.coerceIn(0.45f, 1.35f)).roundToInt().coerceIn(90, 255)
 
     private fun oneShot(durationMs: Long, amplitude: Int): VibrationEffect {
         val amp = if (supportsAmplitudeControl) {
@@ -243,11 +192,19 @@ class HapticEngine(context: Context) {
         return VibrationEffect.createOneShot(durationMs, amp)
     }
 
-    private fun vibrateTouch(effect: VibrationEffect) {
+    private fun waveform(timings: LongArray, amplitudes: IntArray): VibrationEffect {
+        return if (supportsAmplitudeControl) {
+            VibrationEffect.createWaveform(timings, amplitudes, -1)
+        } else {
+            VibrationEffect.createWaveform(timings, -1)
+        }
+    }
+
+    private fun vibrateHardware(effect: VibrationEffect) {
         val v = vibrator ?: return
         if (!v.hasVibrator()) return
-        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU && touchAttributes != null) {
-            v.vibrate(effect, touchAttributes)
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU && hardwareAttributes != null) {
+            v.vibrate(effect, hardwareAttributes)
         } else {
             @Suppress("DEPRECATION")
             v.vibrate(effect)
