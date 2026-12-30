@@ -45,18 +45,22 @@ import com.magictrackpad.windows.bluetooth.TrackpadHidController
 import com.magictrackpad.windows.bluetooth.TrackpadHidService
 import com.magictrackpad.windows.hid.HidInputMode
 import com.magictrackpad.windows.hid.TrackpadSettings
+import com.magictrackpad.windows.hid.TransportMode
 import com.magictrackpad.windows.touch.HapticEngine
 import com.magictrackpad.windows.ui.ConnectSheet
 import com.magictrackpad.windows.ui.MagicTrackpadTheme
 import com.magictrackpad.windows.ui.SettingsSheet
 import com.magictrackpad.windows.ui.SettingsStore
 import com.magictrackpad.windows.ui.TrackpadScreen
+import com.magictrackpad.windows.usb.UsbTurboClient
+import com.magictrackpad.windows.usb.UsbTurboState
 
 class MainActivity : ComponentActivity() {
 
     private val boundController = mutableStateOf<TrackpadHidController?>(null)
     private val permissionsGrantedState = mutableStateOf(false)
     private var isServiceBound = false
+    private lateinit var usbTurboClient: UsbTurboClient
 
     private val serviceConnection = object : ServiceConnection {
         override fun onServiceConnected(name: ComponentName?, service: IBinder?) {
@@ -93,6 +97,14 @@ class MainActivity : ComponentActivity() {
 
         val hapticEngine = HapticEngine(applicationContext)
         val settingsStore = SettingsStore(applicationContext)
+        val initialSettings = settingsStore.loadSettings()
+        usbTurboClient = UsbTurboClient().also { client ->
+            if (initialSettings.transportMode == TransportMode.USB_TURBO) {
+                client.startDiscovery(initialSettings.usbHostAddress)
+            } else {
+                client.startDiscovery(null)
+            }
+        }
         permissionsGrantedState.value = hasRequiredBluetoothPermissions()
 
         if (permissionsGrantedState.value) {
@@ -105,9 +117,12 @@ class MainActivity : ComponentActivity() {
             MagicTrackpadTheme {
                 val controller = boundController.value
                 val permissionsGranted by permissionsGrantedState
-                var settings by remember { mutableStateOf(settingsStore.loadSettings()) }
+                var settings by remember { mutableStateOf(initialSettings) }
                 var showConnectSheet by remember { mutableStateOf(false) }
                 var showSettingsSheet by remember { mutableStateOf(false) }
+                val usbState by usbTurboClient.state.collectAsStateWithLifecycle(
+                    initialValue = UsbTurboState()
+                )
 
                 if (controller != null) {
                     val hidState by controller.state.collectAsStateWithLifecycle(
@@ -123,6 +138,8 @@ class MainActivity : ComponentActivity() {
                     TrackpadScreen(
                         hidController = controller,
                         hidState = hidState,
+                        usbTurboClient = usbTurboClient,
+                        usbState = usbState,
                         settings = settings,
                         hapticEngine = hapticEngine,
                         permissionsGranted = permissionsGranted,
@@ -136,15 +153,33 @@ class MainActivity : ComponentActivity() {
 
                     if (showConnectSheet) {
                         ConnectSheet(
+                            transportMode = settings.transportMode,
+                            savedUsbAddress = settings.usbHostAddress,
                             hidState = hidState,
+                            usbState = usbState,
+                            onSelectTransport = { mode ->
+                                val updated = settings.copy(transportMode = mode)
+                                settings = updated
+                                settingsStore.saveSettings(updated)
+                            },
                             onDismiss = { showConnectSheet = false },
                             onRefreshHosts = { controller.refreshPairedHosts() },
                             onMakeDiscoverable = { requestBluetoothDiscoverable() },
-                            onConnectHost = { host -> controller.connectToDevice(host.device) },
-                            onDisconnect = { controller.disconnect() },
+                            onConnectBtHost = { host -> controller.connectToDevice(host.device) },
+                            onDisconnectBt = { controller.disconnect() },
                             onForcePtpMode = {
                                 controller.forceInputMode(HidInputMode.PRECISION_TOUCHPAD)
-                            }
+                            },
+                            onConnectUsbHost = { ip, name ->
+                                val updated = settings.copy(
+                                    transportMode = TransportMode.USB_TURBO,
+                                    usbHostAddress = ip
+                                )
+                                settings = updated
+                                settingsStore.saveSettings(updated)
+                                usbTurboClient.connect(ip, name)
+                            },
+                            onDisconnectUsb = { usbTurboClient.disconnect() }
                         )
                     }
 
@@ -201,6 +236,9 @@ class MainActivity : ComponentActivity() {
     }
 
     override fun onDestroy() {
+        if (::usbTurboClient.isInitialized) {
+            usbTurboClient.stop()
+        }
         if (isServiceBound) {
             runCatching { unbindService(serviceConnection) }
             isServiceBound = false

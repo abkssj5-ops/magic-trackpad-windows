@@ -5,6 +5,7 @@ import com.magictrackpad.windows.hid.HapticIntensity
 import com.magictrackpad.windows.hid.SmoothingLevel
 import com.magictrackpad.windows.hid.SurfaceTheme
 import com.magictrackpad.windows.hid.TrackpadSettings
+import com.magictrackpad.windows.hid.TransportMode
 
 /**
  * Lightweight SharedPreferences persistence for TrackpadSettings and last connected Windows host.
@@ -26,7 +27,13 @@ class SettingsStore(context: Context) {
             SurfaceTheme.valueOf(prefs.getString("surface_theme", SurfaceTheme.SPACE_BLACK.name)!!)
         }.getOrDefault(SurfaceTheme.SPACE_BLACK)
 
+        val transport = runCatching {
+            TransportMode.valueOf(prefs.getString("transport_mode", TransportMode.BLUETOOTH_PTP.name)!!)
+        }.getOrDefault(TransportMode.BLUETOOTH_PTP)
+
         return TrackpadSettings(
+            transportMode = transport,
+            usbHostAddress = prefs.getString("usb_host_address", "") ?: "",
             smoothing = smoothing,
             hapticIntensity = hapticIntensity,
             tapHapticsEnabled = prefs.getBoolean("tap_haptics", true),
@@ -47,6 +54,8 @@ class SettingsStore(context: Context) {
 
     fun saveSettings(settings: TrackpadSettings) {
         prefs.edit()
+            .putString("transport_mode", settings.transportMode.name)
+            .putString("usb_host_address", settings.usbHostAddress)
             .putString("smoothing", settings.smoothing.name)
             .putString("haptic_intensity", settings.hapticIntensity.name)
             .putBoolean("tap_haptics", settings.tapHapticsEnabled)

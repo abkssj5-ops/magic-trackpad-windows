@@ -5,6 +5,9 @@ import com.magictrackpad.windows.hid.PtpFrame
 import com.magictrackpad.windows.hid.PtpHidDescriptor
 import com.magictrackpad.windows.hid.SmoothingLevel
 import com.magictrackpad.windows.hid.TrackpadSettings
+import com.magictrackpad.windows.hid.TransportMode
+import com.magictrackpad.windows.usb.UsbContactMm
+import com.magictrackpad.windows.usb.UsbTouchFrame
 import kotlin.math.hypot
 import kotlin.math.roundToInt
 
@@ -79,6 +82,7 @@ data class FallbackMouseEvent(
  */
 data class PtpProcessResult(
     val frame: PtpFrame?,
+    val usbFrame: UsbTouchFrame? = null,
     val isCritical: Boolean = false,
     val hapticEvents: List<HapticEvent> = emptyList(),
     val gestureHint: ActiveGestureHint = ActiveGestureHint.IDLE
@@ -185,12 +189,14 @@ class PtpTouchPipeline(
 
         val scanTime = nextMonotonicScanTimeMs(eventTimeMs)
         val frame = buildCurrentFrame(scanTime)
+        val usbFrame = buildCurrentUsbFrame(kind = null, eventTimeMs = eventTimeMs)
         val haptic = if (down) HapticEvent.CLICK_DOWN else HapticEvent.CLICK_RELEASE
         val hint = if (down) ActiveGestureHint.CLICK_HELD else computeGestureHint()
         lastGestureHint = hint
 
         return PtpProcessResult(
             frame = frame,
+            usbFrame = usbFrame,
             isCritical = true,
             hapticEvents = listOf(haptic),
             gestureHint = hint
@@ -313,6 +319,7 @@ class PtpTouchPipeline(
                 lastGestureHint = hint
                 return PtpProcessResult(
                     frame = buildCurrentFrame(scanTime),
+                    usbFrame = buildCurrentUsbFrame(kind = kind, eventTimeMs = eventTimeMs),
                     isCritical = true,
                     hapticEvents = haptics,
                     gestureHint = hint
@@ -348,7 +355,13 @@ class PtpTouchPipeline(
                 }
 
                 val isCriticalTransition = forceHaptic != HapticEvent.NONE
-                val minIntervalMs = 1000L / settings.maxReportHz.coerceIn(60, 144)
+                // USB 120Hz Turbo streams uncapped at full digitizer rate (up to 240Hz); Bluetooth caps cleanly to maxReportHz
+                val effectiveHz = if (settings.transportMode == TransportMode.USB_TURBO) {
+                    240
+                } else {
+                    settings.maxReportHz.coerceIn(60, 144)
+                }
+                val minIntervalMs = 1000L / effectiveHz
                 val shouldEmit = isCriticalTransition || (eventTimeMs - lastMoveEmitMs) >= minIntervalMs
 
                 val hint = twoFingerHint ?: computeGestureHint()
@@ -357,6 +370,7 @@ class PtpTouchPipeline(
                 if (!shouldEmit) {
                     return PtpProcessResult(
                         frame = null,
+                        usbFrame = null,
                         isCritical = false,
                         hapticEvents = haptics,
                         gestureHint = hint
@@ -367,6 +381,7 @@ class PtpTouchPipeline(
                 lastMoveEmitMs = eventTimeMs
                 return PtpProcessResult(
                     frame = buildCurrentFrame(scanTime),
+                    usbFrame = buildCurrentUsbFrame(kind = PointerEventKind.MOVE, eventTimeMs = eventTimeMs),
                     isCritical = isCriticalTransition,
                     hapticEvents = haptics,
                     gestureHint = hint
@@ -408,6 +423,7 @@ class PtpTouchPipeline(
                 val scanTime = nextMonotonicScanTimeMs(eventTimeMs)
                 lastMoveEmitMs = eventTimeMs
                 val releaseFrame = buildCurrentFrame(scanTime)
+                val releaseUsbFrame = buildCurrentUsbFrame(kind = kind, eventTimeMs = eventTimeMs)
 
                 // Remove lifted contacts AFTER generating the mandatory TipSwitch=0 frame
                 val iterator = activeContacts.entries.iterator()
@@ -444,6 +460,7 @@ class PtpTouchPipeline(
                 lastGestureHint = hint
                 return PtpProcessResult(
                     frame = releaseFrame,
+                    usbFrame = releaseUsbFrame,
                     isCritical = true,
                     hapticEvents = haptics,
                     gestureHint = hint
@@ -459,6 +476,7 @@ class PtpTouchPipeline(
                 forcePressClickDown = false
                 val scanTime = nextMonotonicScanTimeMs(eventTimeMs)
                 val cancelFrame = if (activeContacts.isNotEmpty()) buildCurrentFrame(scanTime) else null
+                val cancelUsbFrame = if (activeContacts.isNotEmpty()) buildCurrentUsbFrame(PointerEventKind.CANCEL, eventTimeMs) else null
                 activeContacts.clear()
                 scrollDetentAccumMm = 0f
                 lastGestureHint = ActiveGestureHint.IDLE
@@ -466,6 +484,7 @@ class PtpTouchPipeline(
                 if (prevForceDown) haptics.add(HapticEvent.CLICK_RELEASE)
                 return PtpProcessResult(
                     frame = cancelFrame,
+                    usbFrame = cancelUsbFrame,
                     isCritical = true,
                     hapticEvents = haptics,
                     gestureHint = ActiveGestureHint.IDLE
@@ -763,6 +782,29 @@ class PtpTouchPipeline(
             contacts = contacts,
             scanTime100Us = scanTime100Us,
             buttonDown = externalClickButtonDown || forcePressClickDown
+        )
+    }
+
+    private fun buildCurrentUsbFrame(kind: PointerEventKind?, eventTimeMs: Long): UsbTouchFrame {
+        val contacts = activeContacts.values
+            .take(PtpHidDescriptor.MAX_CONTACTS)
+            .map { c ->
+                UsbContactMm(
+                    contactId = c.hidContactId,
+                    confidence = c.confidence,
+                    tipSwitch = c.tipSwitch,
+                    xMm = c.xMm,
+                    yMm = c.yMm
+                )
+            }
+        val leftDown = (externalClickButtonDown && !externalRightCornerClick) || forcePressClickDown
+        val rightDown = externalClickButtonDown && externalRightCornerClick
+        return UsbTouchFrame(
+            kind = kind,
+            leftButtonDown = leftDown,
+            rightButtonDown = rightDown,
+            timestampMs = eventTimeMs,
+            contacts = contacts
         )
     }
 

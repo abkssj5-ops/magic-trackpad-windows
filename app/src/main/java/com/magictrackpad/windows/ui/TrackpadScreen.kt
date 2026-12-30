@@ -23,6 +23,7 @@ import androidx.compose.material.icons.rounded.Bluetooth
 import androidx.compose.material.icons.rounded.BluetoothConnected
 import androidx.compose.material.icons.rounded.Settings
 import androidx.compose.material.icons.rounded.TouchApp
+import androidx.compose.material.icons.rounded.Usb
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
 import androidx.compose.material3.Surface
@@ -53,16 +54,21 @@ import com.magictrackpad.windows.bluetooth.TrackpadHidController
 import com.magictrackpad.windows.hid.HidInputMode
 import com.magictrackpad.windows.hid.SurfaceTheme
 import com.magictrackpad.windows.hid.TrackpadSettings
+import com.magictrackpad.windows.hid.TransportMode
 import com.magictrackpad.windows.touch.ActiveGestureHint
 import com.magictrackpad.windows.touch.HapticEngine
 import com.magictrackpad.windows.touch.MagicTrackpadSurfaceView
 import com.magictrackpad.windows.touch.VisualTouchPoint
+import com.magictrackpad.windows.usb.UsbTurboClient
+import com.magictrackpad.windows.usb.UsbTurboState
 
 @OptIn(ExperimentalComposeUiApi::class)
 @Composable
 fun TrackpadScreen(
     hidController: TrackpadHidController,
     hidState: HidControllerState,
+    usbTurboClient: UsbTurboClient,
+    usbState: UsbTurboState,
     settings: TrackpadSettings,
     hapticEngine: HapticEngine,
     permissionsGranted: Boolean,
@@ -111,6 +117,7 @@ fun TrackpadScreen(
                     MagicTrackpadSurfaceView(
                         context = ctx,
                         hidController = hidController,
+                        usbTurboClient = usbTurboClient,
                         hapticEngine = hapticEngine,
                         onVisualTouchesChanged = { points -> visualTouches = points },
                         onGestureHintChanged = { hint -> gestureHint = hint }
@@ -174,7 +181,12 @@ fun TrackpadScreen(
             }
 
             // Center watermark when disconnected
-            if (hidState.stage != HidConnectionStage.CONNECTED) {
+            val isAnyConnected = if (settings.transportMode == TransportMode.USB_TURBO) {
+                usbState.isConnected
+            } else {
+                hidState.stage == HidConnectionStage.CONNECTED
+            }
+            if (!isAnyConnected) {
                 Column(
                     modifier = Modifier.align(Alignment.Center),
                     horizontalAlignment = Alignment.CenterHorizontally
@@ -187,7 +199,9 @@ fun TrackpadScreen(
                     )
                     Spacer(modifier = Modifier.height(10.dp))
                     Text(
-                        text = if (!permissionsGranted) {
+                        text = if (settings.transportMode == TransportMode.USB_TURBO) {
+                            "Magic Trackpad · USB 120Hz Turbo"
+                        } else if (!permissionsGranted) {
                             "Grant Bluetooth access to activate Magic Trackpad"
                         } else {
                             "Magic Trackpad · Windows Precision Touchpad"
@@ -198,7 +212,9 @@ fun TrackpadScreen(
                     )
                     Spacer(modifier = Modifier.height(6.dp))
                     Text(
-                        text = if (!permissionsGranted) {
+                        text = if (settings.transportMode == TransportMode.USB_TURBO) {
+                            usbState.statusMessage
+                        } else if (!permissionsGranted) {
                             "Tap the Bluetooth pill above to grant permissions"
                         } else {
                             hidState.lastStatusMessage
@@ -214,11 +230,17 @@ fun TrackpadScreen(
                 modifier = Modifier
                     .align(Alignment.TopCenter)
                     .padding(top = 12.dp),
+                transportMode = settings.transportMode,
                 hidState = hidState,
+                usbState = usbState,
                 gestureHint = gestureHint,
                 permissionsGranted = permissionsGranted,
                 onBluetoothClick = {
-                    if (!permissionsGranted) onRequestPermissions() else onOpenConnectSheet()
+                    if (settings.transportMode == TransportMode.BLUETOOTH_PTP && !permissionsGranted) {
+                        onRequestPermissions()
+                    } else {
+                        onOpenConnectSheet()
+                    }
                 },
                 onSettingsClick = onOpenSettingsSheet
             )
@@ -311,34 +333,61 @@ fun TrackpadScreen(
 @Composable
 private fun StatusControlPill(
     modifier: Modifier = Modifier,
+    transportMode: TransportMode,
     hidState: HidControllerState,
+    usbState: UsbTurboState,
     gestureHint: ActiveGestureHint,
     permissionsGranted: Boolean,
     onBluetoothClick: () -> Unit,
     onSettingsClick: () -> Unit
 ) {
-    val dotColor = when {
-        !permissionsGranted -> Color(0xFFF59E0B)
-        hidState.stage == HidConnectionStage.CONNECTED &&
-            hidState.inputMode == HidInputMode.PRECISION_TOUCHPAD -> Color(0xFF34D399)
-        hidState.stage == HidConnectionStage.CONNECTED -> Color(0xFF60A5FA)
-        hidState.stage == HidConnectionStage.CONNECTING -> Color(0xFFFBBF24)
-        else -> Color(0xFF6B7280)
+    val isUsb = transportMode == TransportMode.USB_TURBO
+
+    val dotColor = if (isUsb) {
+        when {
+            usbState.isConnected -> Color(0xFF38BDF8)
+            usbState.isConnecting -> Color(0xFFFBBF24)
+            else -> Color(0xFF6B7280)
+        }
+    } else {
+        when {
+            !permissionsGranted -> Color(0xFFF59E0B)
+            hidState.stage == HidConnectionStage.CONNECTED &&
+                hidState.inputMode == HidInputMode.PRECISION_TOUCHPAD -> Color(0xFF34D399)
+            hidState.stage == HidConnectionStage.CONNECTED -> Color(0xFF60A5FA)
+            hidState.stage == HidConnectionStage.CONNECTING -> Color(0xFFFBBF24)
+            else -> Color(0xFF6B7280)
+        }
     }
 
-    val hostLabel = when {
-        !permissionsGranted -> "Enable Bluetooth"
-        hidState.stage == HidConnectionStage.CONNECTED -> hidState.connectedHostName ?: "Windows PC"
-        hidState.stage == HidConnectionStage.CONNECTING -> "Connecting…"
-        hidState.stage == HidConnectionStage.BLUETOOTH_DISABLED -> "Bluetooth Off"
-        else -> "Connect PC"
+    val hostLabel = if (isUsb) {
+        when {
+            usbState.isConnected -> usbState.connectedHostName ?: "Windows USB"
+            usbState.isConnecting -> "Connecting USB…"
+            else -> "Connect USB"
+        }
+    } else {
+        when {
+            !permissionsGranted -> "Enable Bluetooth"
+            hidState.stage == HidConnectionStage.CONNECTED -> hidState.connectedHostName ?: "Windows PC"
+            hidState.stage == HidConnectionStage.CONNECTING -> "Connecting…"
+            hidState.stage == HidConnectionStage.BLUETOOTH_DISABLED -> "Bluetooth Off"
+            else -> "Connect PC"
+        }
     }
 
-    val modeBadge = when {
-        hidState.stage != HidConnectionStage.CONNECTED -> null
-        hidState.inputMode == HidInputMode.PRECISION_TOUCHPAD -> "PTP"
-        else -> "MOUSE"
+    val modeBadge = if (isUsb) {
+        if (usbState.isConnected) "USB 120Hz" else "USB"
+    } else {
+        when {
+            hidState.stage != HidConnectionStage.CONNECTED -> null
+            hidState.inputMode == HidInputMode.PRECISION_TOUCHPAD -> "PTP"
+            else -> "MOUSE"
+        }
     }
+
+    val liveHz = if (isUsb) usbState.liveReportHz else hidState.liveReportHz
+    val isConnected = if (isUsb) usbState.isConnected else hidState.stage == HidConnectionStage.CONNECTED
 
     Surface(
         modifier = modifier,
@@ -368,12 +417,12 @@ private fun StatusControlPill(
                         .background(dotColor)
                 )
                 Icon(
-                    imageVector = if (hidState.stage == HidConnectionStage.CONNECTED) {
-                        Icons.Rounded.BluetoothConnected
-                    } else {
-                        Icons.Rounded.Bluetooth
+                    imageVector = when {
+                        isUsb -> Icons.Rounded.Usb
+                        hidState.stage == HidConnectionStage.CONNECTED -> Icons.Rounded.BluetoothConnected
+                        else -> Icons.Rounded.Bluetooth
                     },
-                    contentDescription = "Bluetooth Host",
+                    contentDescription = "Connection",
                     tint = Color(0xFFE5E7EB),
                     modifier = Modifier.size(16.dp)
                 )
@@ -384,17 +433,25 @@ private fun StatusControlPill(
                     fontWeight = FontWeight.Medium
                 )
                 if (modeBadge != null) {
+                    val badgeBg = when {
+                        isUsb -> Color(0x3338BDF8)
+                        modeBadge == "PTP" -> Color(0x3334D399)
+                        else -> Color(0x3360A5FA)
+                    }
+                    val badgeFg = when {
+                        isUsb -> Color(0xFF7DD3FC)
+                        modeBadge == "PTP" -> Color(0xFF6EE7B7)
+                        else -> Color(0xFF93C5FD)
+                    }
                     Box(
                         modifier = Modifier
                             .clip(RoundedCornerShape(6.dp))
-                            .background(
-                                if (modeBadge == "PTP") Color(0x3334D399) else Color(0x3360A5FA)
-                            )
+                            .background(badgeBg)
                             .padding(horizontal = 6.dp, vertical = 2.dp)
                     ) {
                         Text(
                             text = modeBadge,
-                            color = if (modeBadge == "PTP") Color(0xFF6EE7B7) else Color(0xFF93C5FD),
+                            color = badgeFg,
                             fontSize = 10.sp,
                             fontWeight = FontWeight.Bold,
                             letterSpacing = 0.6.sp
@@ -418,9 +475,9 @@ private fun StatusControlPill(
                         )
                     }
                 }
-                if (hidState.stage == HidConnectionStage.CONNECTED && hidState.liveReportHz > 0) {
+                if (isConnected && liveHz > 0) {
                     Text(
-                        text = "${hidState.liveReportHz} Hz",
+                        text = "$liveHz Hz",
                         color = Color(0xFF9CA3AF),
                         fontSize = 11.sp
                     )

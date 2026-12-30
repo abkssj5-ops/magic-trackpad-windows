@@ -1,4 +1,4 @@
-name: Build Android APK
+name: Build Android APK & Windows USB Receiver
 
 on:
   push:
@@ -27,24 +27,64 @@ jobs:
         with:
           gradle-version: '8.9'
 
-      - name: Run unit tests & build Debug APK
+      - name: Run Android unit tests & build Debug APK
         run: gradle testDebugUnitTest assembleDebug --no-daemon --stacktrace
 
-      - name: Upload APK workflow artifact
+      - name: Upload APK artifact
         uses: actions/upload-artifact@v4
         with:
           name: MagicTrackpad-Windows-APK
           path: app/build/outputs/apk/debug/app-debug.apk
 
-      - name: Publish GitHub Release with direct APK download
+  build-windows-receiver:
+    runs-on: windows-latest
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Set up .NET 8 SDK
+        uses: actions/setup-dotnet@v4
+        with:
+          dotnet-version: '8.0.x'
+
+      - name: Publish single-file Windows x64 USB 120Hz Receiver
+        run: |
+          dotnet publish windows-receiver/MagicTrackpadReceiver.csproj -c Release -r win-x64 --self-contained false -p:PublishSingleFile=true -o publish-win64
+
+      - name: Upload Windows Receiver artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: MagicTrackpad-Receiver-Win64
+          path: publish-win64/MagicTrackpadReceiver.exe
+
+  publish-release:
+    needs: [ build-apk, build-windows-receiver ]
+    runs-on: ubuntu-latest
+
+    steps:
+      - name: Download APK artifact
+        uses: actions/download-artifact@v4
+        with:
+          name: MagicTrackpad-Windows-APK
+          path: release-assets
+
+      - name: Download Windows Receiver artifact
+        uses: actions/download-artifact@v4
+        with:
+          name: MagicTrackpad-Receiver-Win64
+          path: release-assets
+
+      - name: Publish GitHub Release v1.2.0
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         run: |
-          cp app/build/outputs/apk/debug/app-debug.apk MagicTrackpad-Windows-v1.1.1.apk
-          if gh release view v1.1.1 >/dev/null 2>&1; then
-            gh release upload v1.1.1 MagicTrackpad-Windows-v1.1.1.apk --clobber
+          cp release-assets/app-debug.apk MagicTrackpad-Windows-v1.2.0.apk
+          cp release-assets/MagicTrackpadReceiver.exe MagicTrackpad-Receiver-Win64-v1.2.0.exe
+          if gh release view v1.2.0 >/dev/null 2>&1; then
+            gh release upload v1.2.0 MagicTrackpad-Windows-v1.2.0.apk MagicTrackpad-Receiver-Win64-v1.2.0.exe --clobber
           else
-            gh release create v1.1.1 MagicTrackpad-Windows-v1.1.1.apk \
-              --title "Magic Trackpad for Windows v1.1.1" \
-              --notes "Dramatically stronger Samsung S22 Ultra Taptic haptics: switches from whisper-quiet PRIMITIVE_TICK/USAGE_TOUCH to full-cycle LRA pulses with VibrationAttributes.USAGE_HARDWARE_FEEDBACK + Max (Turbo) preset."
+            gh release create v1.2.0 MagicTrackpad-Windows-v1.2.0.apk MagicTrackpad-Receiver-Win64-v1.2.0.exe \
+              --title "Magic Trackpad for Windows v1.2.0 (Bluetooth PTP + USB 120Hz Turbo)" \
+              --notes "Adds wired USB 120Hz-240Hz Turbo Mode (~1 ms latency, Apple macOS pointer acceleration curve, 120Hz inertial scrolling, optional macOS 3-finger drag, 4-finger desktop switching, auto-discovery over USB Tethering / ADB / LAN) alongside driverless Bluetooth Precision Touchpad mode."
           fi

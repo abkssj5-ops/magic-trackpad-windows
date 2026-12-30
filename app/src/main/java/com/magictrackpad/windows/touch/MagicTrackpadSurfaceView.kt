@@ -9,19 +9,22 @@ import android.view.MotionEvent
 import android.view.View
 import com.magictrackpad.windows.bluetooth.TrackpadHidController
 import com.magictrackpad.windows.hid.TrackpadSettings
+import com.magictrackpad.windows.hid.TransportMode
+import com.magictrackpad.windows.usb.UsbTurboClient
 
 /**
  * Ultra-low-latency native Android View requesting unbuffered touchscreen dispatch
  * directly from the digitizer IC (bypassing Compose's vsync-batched pointerInput queue).
  *
- * Ingests every MotionEvent historical sample using exact hardware event timestamps
- * into the millimeter-domain One-Euro filter, routes critical transitions vs coalescable
- * moves to the Bluetooth HID controller, and drives Apple Taptic–style haptics.
+ * Dual-transport routing:
+ *  - USB_TURBO: Streams 0.01 mm precision 5-finger frames uncapped (120Hz–240Hz) over wired USB TCP_NODELAY.
+ *  - BLUETOOTH_PTP: Streams coalesced 90Hz Windows Precision Touchpad HID frames driverlessly.
  */
 @SuppressLint("ViewConstructor")
 class MagicTrackpadSurfaceView(
     context: Context,
     private val hidController: TrackpadHidController,
+    private val usbTurboClient: UsbTurboClient,
     private val hapticEngine: HapticEngine,
     private val onVisualTouchesChanged: (List<VisualTouchPoint>) -> Unit,
     private val onGestureHintChanged: (ActiveGestureHint) -> Unit
@@ -45,22 +48,25 @@ class MagicTrackpadSurfaceView(
 
     fun setPhysicalClickButtonDown(down: Boolean, rightCorner: Boolean = false) {
         val nowMs = SystemClock.uptimeMillis()
-        if (hidController.isPrecisionTouchpadMode()) {
-            val result = pipeline.setExternalClickDown(down, rightCorner, nowMs)
+        val result = pipeline.setExternalClickDown(down, rightCorner, nowMs)
+
+        if (settings.transportMode == TransportMode.USB_TURBO) {
+            if (result.usbFrame != null) {
+                usbTurboClient.sendTouchFrame(result.usbFrame)
+            }
+        } else if (hidController.isPrecisionTouchpadMode()) {
             if (result.frame != null) {
                 hidController.sendTouchpadFrame(result.frame, isCritical = true)
             }
-            playHaptics(result.hapticEvents)
-            onGestureHintChanged(result.gestureHint)
         } else {
-            val result = pipeline.setExternalClickDown(down, rightCorner, nowMs)
             hidController.sendFallbackMouseReport(
                 leftButton = down && !rightCorner,
                 rightButton = down && rightCorner
             )
-            playHaptics(result.hapticEvents)
-            onGestureHintChanged(result.gestureHint)
         }
+
+        playHaptics(result.hapticEvents)
+        onGestureHintChanged(result.gestureHint)
         onVisualTouchesChanged(pipeline.getVisualPoints(width.toFloat(), height.toFloat()))
     }
 
@@ -84,7 +90,6 @@ class MagicTrackpadSurfaceView(
         val h = height.toFloat()
         val pointerCount = event.pointerCount
 
-        // Ingest intermediate hardware digitizer samples first for razor-accurate velocity filtering
         if (kind == PointerEventKind.MOVE && event.historySize > 0) {
             val histPointers = ArrayList<RawPointer>(pointerCount)
             for (hIdx in 0 until event.historySize) {
@@ -130,32 +135,24 @@ class MagicTrackpadSurfaceView(
         }
 
         val eventTimeMs = event.eventTime
+        val result = pipeline.processPtpEvent(
+            kind = kind,
+            actionPointerId = actionPointerId,
+            pointers = pointers,
+            surfaceWidthPx = w,
+            surfaceHeightPx = h,
+            eventTimeMs = eventTimeMs
+        )
 
-        if (hidController.isPrecisionTouchpadMode()) {
-            val result = pipeline.processPtpEvent(
-                kind = kind,
-                actionPointerId = actionPointerId,
-                pointers = pointers,
-                surfaceWidthPx = w,
-                surfaceHeightPx = h,
-                eventTimeMs = eventTimeMs
-            )
-
+        if (settings.transportMode == TransportMode.USB_TURBO) {
+            if (result.usbFrame != null) {
+                usbTurboClient.sendTouchFrame(result.usbFrame)
+            }
+        } else if (hidController.isPrecisionTouchpadMode()) {
             if (result.frame != null) {
                 hidController.sendTouchpadFrame(result.frame, isCritical = result.isCritical)
             }
-
-            playHaptics(result.hapticEvents)
-            onGestureHintChanged(result.gestureHint)
         } else {
-            val result = pipeline.processPtpEvent(
-                kind = kind,
-                actionPointerId = actionPointerId,
-                pointers = pointers,
-                surfaceWidthPx = w,
-                surfaceHeightPx = h,
-                eventTimeMs = eventTimeMs
-            )
             val fallbackEvents = pipeline.processFallbackMouseEvent(
                 kind = kind,
                 pointers = pointers,
@@ -170,9 +167,10 @@ class MagicTrackpadSurfaceView(
                     wheel = evt.wheel
                 )
             }
-            playHaptics(result.hapticEvents)
-            onGestureHintChanged(result.gestureHint)
         }
+
+        playHaptics(result.hapticEvents)
+        onGestureHintChanged(result.gestureHint)
 
         if (settings.showTouchRipples) {
             onVisualTouchesChanged(pipeline.getVisualPoints(w, h))

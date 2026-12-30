@@ -95,9 +95,19 @@ enum class SurfaceTheme(val label: String) {
 }
 
 /**
+ * Active link transport between Android trackpad and Windows PC.
+ */
+enum class TransportMode(val label: String) {
+    BLUETOOTH_PTP("Bluetooth PTP"),
+    USB_TURBO("USB 120Hz Turbo")
+}
+
+/**
  * User-configurable runtime settings persisted across sessions.
  */
 data class TrackpadSettings(
+    val transportMode: TransportMode = TransportMode.BLUETOOTH_PTP,
+    val usbHostAddress: String = "",
     val smoothing: SmoothingLevel = SmoothingLevel.MAGIC,
     val hapticIntensity: HapticIntensity = HapticIntensity.STRONG,
     val tapHapticsEnabled: Boolean = true,
