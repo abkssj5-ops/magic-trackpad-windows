@@ -10,8 +10,8 @@ import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
+import androidx.compose.foundation.layout.fillMaxHeight
 import androidx.compose.foundation.layout.fillMaxSize
-import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
@@ -36,9 +36,12 @@ import androidx.compose.ui.Alignment
 import androidx.compose.ui.ExperimentalComposeUiApi
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
+import androidx.compose.ui.geometry.CornerRadius
 import androidx.compose.ui.geometry.Offset
+import androidx.compose.ui.geometry.Size
 import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.drawscope.Stroke
 import androidx.compose.ui.input.pointer.pointerInteropFilter
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.dp
@@ -50,6 +53,7 @@ import com.magictrackpad.windows.bluetooth.TrackpadHidController
 import com.magictrackpad.windows.hid.HidInputMode
 import com.magictrackpad.windows.hid.SurfaceTheme
 import com.magictrackpad.windows.hid.TrackpadSettings
+import com.magictrackpad.windows.touch.ActiveGestureHint
 import com.magictrackpad.windows.touch.HapticEngine
 import com.magictrackpad.windows.touch.MagicTrackpadSurfaceView
 import com.magictrackpad.windows.touch.VisualTouchPoint
@@ -67,8 +71,10 @@ fun TrackpadScreen(
     onOpenSettingsSheet: () -> Unit
 ) {
     var visualTouches by remember { mutableStateOf<List<VisualTouchPoint>>(emptyList()) }
+    var gestureHint by remember { mutableStateOf(ActiveGestureHint.IDLE) }
     var surfaceViewRef by remember { mutableStateOf<MagicTrackpadSurfaceView?>(null) }
-    var clickBarPressed by remember { mutableStateOf(false) }
+    var leftClickPressed by remember { mutableStateOf(false) }
+    var rightClickPressed by remember { mutableStateOf(false) }
 
     val isDarkSurface = settings.surfaceTheme == SurfaceTheme.SPACE_BLACK
     val outerBezelColor = if (isDarkSurface) Color(0xFF060709) else Color(0xFFBFC4CF)
@@ -98,7 +104,7 @@ fun TrackpadScreen(
                 .background(glassGradient)
                 .border(1.5.dp, glassBorderColor, RoundedCornerShape(28.dp))
         ) {
-            // Unbuffered 120Hz+ raw Android digitizer surface
+            // Unbuffered high-frequency digitizer surface
             AndroidView(
                 modifier = Modifier.fillMaxSize(),
                 factory = { ctx ->
@@ -106,7 +112,8 @@ fun TrackpadScreen(
                         context = ctx,
                         hidController = hidController,
                         hapticEngine = hapticEngine,
-                        onVisualTouchesChanged = { points -> visualTouches = points }
+                        onVisualTouchesChanged = { points -> visualTouches = points },
+                        onGestureHintChanged = { hint -> gestureHint = hint }
                     ).also {
                         it.applySettings(settings)
                         surfaceViewRef = it
@@ -117,9 +124,28 @@ fun TrackpadScreen(
                 }
             )
 
-            // Subtle Apple-style glass contact glow overlay
-            if (settings.showTouchRipples && visualTouches.isNotEmpty()) {
-                Canvas(modifier = Modifier.fillMaxSize()) {
+            // Active Glass Chamfer Border + Finger Contact Ripples
+            Canvas(modifier = Modifier.fillMaxSize()) {
+                if (settings.showActiveBorder && settings.edgeGuardPercent > 0.005f) {
+                    val mx = size.width * settings.edgeGuardPercent
+                    val my = size.height * settings.edgeGuardPercent
+                    val activeBorderColor = if (gestureHint == ActiveGestureHint.EDGE_GUARD) {
+                        Color(0x88F59E0B)
+                    } else if (isDarkSurface) {
+                        Color(0x18FFFFFF)
+                    } else {
+                        Color(0x26181C24)
+                    }
+                    drawRoundRect(
+                        color = activeBorderColor,
+                        topLeft = Offset(mx, my),
+                        size = Size(size.width - 2f * mx, size.height - 2f * my),
+                        cornerRadius = CornerRadius(20.dp.toPx(), 20.dp.toPx()),
+                        style = Stroke(width = 1.dp.toPx())
+                    )
+                }
+
+                if (settings.showTouchRipples && visualTouches.isNotEmpty()) {
                     for (pt in visualTouches) {
                         val center = Offset(pt.xFraction * size.width, pt.yFraction * size.height)
                         val baseColor = when {
@@ -128,7 +154,7 @@ fun TrackpadScreen(
                             isDarkSurface -> Color(0xFFE2E8F0)
                             else -> Color(0xFF3B82F6)
                         }
-                        val outerRadius = if (pt.isClicking) 68.dp.toPx() else 52.dp.toPx()
+                        val outerRadius = if (pt.isClicking) 68.dp.toPx() else 50.dp.toPx()
                         drawCircle(
                             brush = Brush.radialGradient(
                                 colors = listOf(baseColor.copy(alpha = 0.28f), Color.Transparent),
@@ -140,7 +166,7 @@ fun TrackpadScreen(
                         )
                         drawCircle(
                             color = baseColor.copy(alpha = 0.55f),
-                            radius = if (pt.isClicking) 10.dp.toPx() else 7.dp.toPx(),
+                            radius = if (pt.isClicking) 10.dp.toPx() else 6.5.dp.toPx(),
                             center = center
                         )
                     }
@@ -183,12 +209,13 @@ fun TrackpadScreen(
                 }
             }
 
-            // Floating Top Control Pill (minimal footprint so entire glass surface stays usable)
+            // Floating Top Control & Live Gesture Pill
             StatusControlPill(
                 modifier = Modifier
                     .align(Alignment.TopCenter)
                     .padding(top = 12.dp),
                 hidState = hidState,
+                gestureHint = gestureHint,
                 permissionsGranted = permissionsGranted,
                 onBluetoothClick = {
                     if (!permissionsGranted) onRequestPermissions() else onOpenConnectSheet()
@@ -196,50 +223,86 @@ fun TrackpadScreen(
                 onSettingsClick = onOpenSettingsSheet
             )
 
-            // Subtle bottom physical Clickpad press bar for thumb click-and-drag
-            Box(
+            // Ergonomic Split Clickpad Press Bar (Left Click + Right Click with Apple Taptic press/release)
+            Row(
                 modifier = Modifier
                     .align(Alignment.BottomCenter)
                     .padding(bottom = 10.dp)
-                    .width(210.dp)
+                    .width(290.dp)
                     .height(34.dp)
                     .clip(RoundedCornerShape(18.dp))
-                    .background(
-                        when {
-                            clickBarPressed -> Color(0x444C9AFF)
-                            isDarkSurface -> Color(0x18FFFFFF)
-                            else -> Color(0x22181C24)
-                        }
-                    )
-                    .border(
-                        width = 1.dp,
-                        color = if (clickBarPressed) Color(0x9960A5FA) else glassBorderColor,
-                        shape = RoundedCornerShape(18.dp)
-                    )
-                    .pointerInteropFilter { motionEvent ->
-                        when (motionEvent.actionMasked) {
-                            MotionEvent.ACTION_DOWN -> {
-                                clickBarPressed = true
-                                surfaceViewRef?.setPhysicalClickButtonDown(true)
-                                true
-                            }
-                            MotionEvent.ACTION_UP, MotionEvent.ACTION_CANCEL -> {
-                                clickBarPressed = false
-                                surfaceViewRef?.setPhysicalClickButtonDown(false)
-                                true
-                            }
-                            else -> true
-                        }
-                    },
-                contentAlignment = Alignment.Center
+                    .background(if (isDarkSurface) Color(0x16FFFFFF) else Color(0x20181C24))
+                    .border(1.dp, glassBorderColor, RoundedCornerShape(18.dp)),
+                verticalAlignment = Alignment.CenterVertically
             ) {
-                Text(
-                    text = if (clickBarPressed) "CLICK HELD" else "CLICKPAD PRESS",
-                    fontSize = 10.sp,
-                    letterSpacing = 1.4.sp,
-                    fontWeight = FontWeight.SemiBold,
-                    color = if (clickBarPressed) Color(0xFF93C5FD) else subtleLabelColor
+                Box(
+                    modifier = Modifier
+                        .weight(1.35f)
+                        .fillMaxHeight()
+                        .background(if (leftClickPressed) Color(0x444C9AFF) else Color.Transparent)
+                        .pointerInteropFilter { motionEvent ->
+                            when (motionEvent.actionMasked) {
+                                MotionEvent.ACTION_DOWN -> {
+                                    leftClickPressed = true
+                                    surfaceViewRef?.setPhysicalClickButtonDown(down = true, rightCorner = false)
+                                    true
+                                }
+                                MotionEvent.ACTION_UP, MotionEvent.ACTION_CANCEL -> {
+                                    leftClickPressed = false
+                                    surfaceViewRef?.setPhysicalClickButtonDown(down = false, rightCorner = false)
+                                    true
+                                }
+                                else -> true
+                            }
+                        },
+                    contentAlignment = Alignment.Center
+                ) {
+                    Text(
+                        text = if (leftClickPressed) "CLICK HELD" else "LEFT CLICK",
+                        fontSize = 10.sp,
+                        letterSpacing = 1.2.sp,
+                        fontWeight = FontWeight.SemiBold,
+                        color = if (leftClickPressed) Color(0xFF93C5FD) else subtleLabelColor
+                    )
+                }
+
+                Box(
+                    modifier = Modifier
+                        .width(1.dp)
+                        .height(18.dp)
+                        .background(glassBorderColor)
                 )
+
+                Box(
+                    modifier = Modifier
+                        .weight(1f)
+                        .fillMaxHeight()
+                        .background(if (rightClickPressed) Color(0x444C9AFF) else Color.Transparent)
+                        .pointerInteropFilter { motionEvent ->
+                            when (motionEvent.actionMasked) {
+                                MotionEvent.ACTION_DOWN -> {
+                                    rightClickPressed = true
+                                    surfaceViewRef?.setPhysicalClickButtonDown(down = true, rightCorner = true)
+                                    true
+                                }
+                                MotionEvent.ACTION_UP, MotionEvent.ACTION_CANCEL -> {
+                                    rightClickPressed = false
+                                    surfaceViewRef?.setPhysicalClickButtonDown(down = false, rightCorner = true)
+                                    true
+                                }
+                                else -> true
+                            }
+                        },
+                    contentAlignment = Alignment.Center
+                ) {
+                    Text(
+                        text = if (rightClickPressed) "RIGHT HELD" else "RIGHT CLICK",
+                        fontSize = 10.sp,
+                        letterSpacing = 1.1.sp,
+                        fontWeight = FontWeight.SemiBold,
+                        color = if (rightClickPressed) Color(0xFF93C5FD) else subtleLabelColor
+                    )
+                }
             }
         }
     }
@@ -249,6 +312,7 @@ fun TrackpadScreen(
 private fun StatusControlPill(
     modifier: Modifier = Modifier,
     hidState: HidControllerState,
+    gestureHint: ActiveGestureHint,
     permissionsGranted: Boolean,
     onBluetoothClick: () -> Unit,
     onSettingsClick: () -> Unit
@@ -334,6 +398,23 @@ private fun StatusControlPill(
                             fontSize = 10.sp,
                             fontWeight = FontWeight.Bold,
                             letterSpacing = 0.6.sp
+                        )
+                    }
+                }
+                if (gestureHint.badge.isNotEmpty()) {
+                    val isGuard = gestureHint == ActiveGestureHint.EDGE_GUARD
+                    Box(
+                        modifier = Modifier
+                            .clip(RoundedCornerShape(6.dp))
+                            .background(if (isGuard) Color(0x33F59E0B) else Color(0x28FFFFFF))
+                            .padding(horizontal = 6.dp, vertical = 2.dp)
+                    ) {
+                        Text(
+                            text = gestureHint.badge,
+                            color = if (isGuard) Color(0xFFFBBF24) else Color(0xFFE5E7EB),
+                            fontSize = 10.sp,
+                            fontWeight = FontWeight.SemiBold,
+                            letterSpacing = 0.5.sp
                         )
                     }
                 }

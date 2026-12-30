@@ -49,6 +49,7 @@ import com.magictrackpad.windows.touch.HapticEngine
 import com.magictrackpad.windows.ui.ConnectSheet
 import com.magictrackpad.windows.ui.MagicTrackpadTheme
 import com.magictrackpad.windows.ui.SettingsSheet
+import com.magictrackpad.windows.ui.SettingsStore
 import com.magictrackpad.windows.ui.TrackpadScreen
 
 class MainActivity : ComponentActivity() {
@@ -91,6 +92,7 @@ class MainActivity : ComponentActivity() {
         configureImmersiveTrackpadWindow()
 
         val hapticEngine = HapticEngine(applicationContext)
+        val settingsStore = SettingsStore(applicationContext)
         permissionsGrantedState.value = hasRequiredBluetoothPermissions()
 
         if (permissionsGrantedState.value) {
@@ -103,7 +105,7 @@ class MainActivity : ComponentActivity() {
             MagicTrackpadTheme {
                 val controller = boundController.value
                 val permissionsGranted by permissionsGrantedState
-                var settings by remember { mutableStateOf(TrackpadSettings()) }
+                var settings by remember { mutableStateOf(settingsStore.loadSettings()) }
                 var showConnectSheet by remember { mutableStateOf(false) }
                 var showSettingsSheet by remember { mutableStateOf(false) }
 
@@ -149,7 +151,11 @@ class MainActivity : ComponentActivity() {
                     if (showSettingsSheet) {
                         SettingsSheet(
                             settings = settings,
-                            onSettingsChanged = { settings = it },
+                            hapticEngine = hapticEngine,
+                            onSettingsChanged = { updated ->
+                                settings = updated
+                                settingsStore.saveSettings(updated)
+                            },
                             onDismiss = { showSettingsSheet = false }
                         )
                     }

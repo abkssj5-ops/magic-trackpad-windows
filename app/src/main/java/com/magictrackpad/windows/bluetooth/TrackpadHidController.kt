@@ -4,7 +4,6 @@ import android.annotation.SuppressLint
 import android.bluetooth.BluetoothAdapter
 import android.bluetooth.BluetoothDevice
 import android.bluetooth.BluetoothHidDevice
-import android.bluetooth.BluetoothHidDeviceAppQosSettings
 import android.bluetooth.BluetoothHidDeviceAppSdpSettings
 import android.bluetooth.BluetoothManager
 import android.bluetooth.BluetoothProfile
@@ -19,12 +18,15 @@ import com.magictrackpad.windows.hid.PtpFrame
 import com.magictrackpad.windows.hid.PtpHidDescriptor
 import com.magictrackpad.windows.hid.PtpReportEncoder
 import com.magictrackpad.windows.hid.SelectiveReportingState
+import com.magictrackpad.windows.ui.SettingsStore
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.flow.update
 import java.util.concurrent.Executors
+import java.util.concurrent.atomic.AtomicBoolean
 import java.util.concurrent.atomic.AtomicInteger
+import java.util.concurrent.atomic.AtomicReference
 
 data class PairedHost(
     val name: String,
@@ -57,8 +59,11 @@ data class HidControllerState(
  * Controls Android's BluetoothHidDevice profile to expose this device as a native
  * Windows Precision Touchpad over Bluetooth Classic HID.
  *
- * All outgoing HID input reports are dispatched on a dedicated URGENT_DISPLAY HandlerThread
- * so UI recompositions never add jitter to 120Hz touch frames.
+ * v1.1.0 Zero-Jitter TX Scheduler:
+ *  - Critical transitions (DOWN/UP/CANCEL/CLICK) are dispatched immediately in order and clear
+ *    any stale pending MOVE frame.
+ *  - MOVE frames coalesce into a single-slot AtomicReference mailbox so Bluetooth ACL stalls
+ *    NEVER build a backlog or cause jerky burst-flushes on Windows.
  */
 @SuppressLint("MissingPermission")
 class TrackpadHidController(private val context: Context) {
@@ -70,6 +75,7 @@ class TrackpadHidController(private val context: Context) {
         private const val SDP_PROVIDER = "MagicTrackpad"
     }
 
+    private val settingsStore = SettingsStore(context)
     private val bluetoothManager: BluetoothManager? =
         context.getSystemService(Context.BLUETOOTH_SERVICE) as? BluetoothManager
     private val bluetoothAdapter: BluetoothAdapter? = bluetoothManager?.adapter
@@ -81,6 +87,20 @@ class TrackpadHidController(private val context: Context) {
         Process.THREAD_PRIORITY_URGENT_DISPLAY
     ).apply { start() }
     private val txHandler = Handler(txThread.looper)
+
+    // Single-slot latest-frame coalescing mailbox for smooth zero-backlog MOVE frames
+    private val pendingMoveFrame = AtomicReference<PtpFrame?>(null)
+    private val moveTxScheduled = AtomicBoolean(false)
+
+    private val moveFlushRunnable = Runnable {
+        moveTxScheduled.set(false)
+        val frame = pendingMoveFrame.getAndSet(null) ?: return@Runnable
+        transmitTouchpadFrameNow(frame)
+        // If another move arrived while transmitting, schedule one clean follow-up
+        if (pendingMoveFrame.get() != null && moveTxScheduled.compareAndSet(false, true)) {
+            txHandler.post(moveFlushRunnable)
+        }
+    }
 
     @Volatile
     private var hidDevice: BluetoothHidDevice? = null
@@ -97,7 +117,9 @@ class TrackpadHidController(private val context: Context) {
     @Volatile
     private var currentSelectiveReporting: SelectiveReportingState = SelectiveReportingState()
 
-    // Reusable mouse buffer confined to txThread
+    @Volatile
+    private var autoReconnectAttempted: Boolean = false
+
     private val mouseTxBuffer = ByteArray(PtpHidDescriptor.MOUSE_INPUT_REPORT_BYTES)
 
     // Report-rate telemetry
@@ -121,6 +143,7 @@ class TrackpadHidController(private val context: Context) {
             hidDevice = null
             connectedHost = null
             isAppRegistered = false
+            pendingMoveFrame.set(null)
             _state.update {
                 it.copy(
                     stage = HidConnectionStage.IDLE,
@@ -148,9 +171,12 @@ class TrackpadHidController(private val context: Context) {
                 }
                 if (pluggedDevice != null) {
                     connectToDevice(pluggedDevice)
+                } else {
+                    tryAutoReconnectLastHost()
                 }
             } else {
                 connectedHost = null
+                pendingMoveFrame.set(null)
                 _state.update {
                     it.copy(
                         stage = HidConnectionStage.IDLE,
@@ -168,7 +194,10 @@ class TrackpadHidController(private val context: Context) {
             when (state) {
                 BluetoothProfile.STATE_CONNECTED -> {
                     connectedHost = device
-                    // Per Microsoft PTP spec, begin in Mouse mode until Windows sends SET_REPORT(InputMode = 0x03)
+                    pendingMoveFrame.set(null)
+                    if (device?.address != null) {
+                        settingsStore.saveLastHostAddress(device.address)
+                    }
                     currentInputMode = HidInputMode.MOUSE
                     currentSelectiveReporting = SelectiveReportingState()
                     _state.update {
@@ -196,6 +225,7 @@ class TrackpadHidController(private val context: Context) {
                     if (connectedHost?.address == device?.address) {
                         connectedHost = null
                     }
+                    pendingMoveFrame.set(null)
                     currentInputMode = HidInputMode.MOUSE
                     _state.update {
                         it.copy(
@@ -308,8 +338,6 @@ class TrackpadHidController(private val context: Context) {
         }
 
         override fun onSetProtocol(device: BluetoothDevice?, protocol: Byte) {
-            Log.d(TAG, "onSetProtocol: protocol=$protocol")
-            // Report Protocol (1) is required for full HID descriptors; Boot Protocol (0) is Mouse-only.
             if (protocol == BluetoothHidDevice.PROTOCOL_BOOT_MODE) {
                 currentInputMode = HidInputMode.MOUSE
                 _state.update { it.copy(inputMode = HidInputMode.MOUSE) }
@@ -317,8 +345,8 @@ class TrackpadHidController(private val context: Context) {
         }
 
         override fun onVirtualCableUnplug(device: BluetoothDevice?) {
-            Log.w(TAG, "onVirtualCableUnplug from ${device?.address}")
             connectedHost = null
+            pendingMoveFrame.set(null)
             currentInputMode = HidInputMode.MOUSE
             _state.update {
                 it.copy(
@@ -363,6 +391,7 @@ class TrackpadHidController(private val context: Context) {
     fun stop() {
         val hid = hidDevice
         val host = connectedHost
+        pendingMoveFrame.set(null)
         if (hid != null) {
             if (host != null) {
                 runCatching { hid.disconnect(host) }
@@ -419,13 +448,10 @@ class TrackpadHidController(private val context: Context) {
     fun disconnect() {
         val hid = hidDevice ?: return
         val host = connectedHost ?: return
+        pendingMoveFrame.set(null)
         hid.disconnect(host)
     }
 
-    /**
-     * Allows manual override for testing/diagnostics if a host accepts PTP frames without
-     * sending SET_REPORT(InputMode = 0x03) first.
-     */
     fun forceInputMode(mode: HidInputMode) {
         currentInputMode = mode
         _state.update {
@@ -441,32 +467,29 @@ class TrackpadHidController(private val context: Context) {
     fun isConnected(): Boolean = connectedHost != null && hidDevice != null
 
     /**
-     * Enqueues a Windows Precision Touchpad multi-touch frame (1..3 Hybrid Mode packets)
-     * on the urgent HID TX thread.
+     * Dispatches a Windows Precision Touchpad frame.
+     *
+     * @param isCritical True for DOWN/UP/CANCEL/CLICK transitions (sent immediately, never dropped).
+     *                   False for MOVE updates (coalesced to single latest frame to eliminate BT stutter).
      */
-    fun sendTouchpadFrame(frame: PtpFrame) {
-        val hid = hidDevice ?: return
-        val host = connectedHost ?: return
-        txHandler.post {
-            val packets = PtpReportEncoder.encodeTouchpadHybridReports(
-                frame = frame,
-                selectiveReporting = currentSelectiveReporting
-            )
-            var sentAny = false
-            for (payload in packets) {
-                if (hid.sendReport(host, PtpHidDescriptor.REPORT_ID_TOUCHPAD.toInt(), payload)) {
-                    sentAny = true
-                }
+    fun sendTouchpadFrame(frame: PtpFrame, isCritical: Boolean = false) {
+        if (hidDevice == null || connectedHost == null) return
+
+        if (isCritical) {
+            // Drop any stale intermediate move so critical lift/down/click arrives cleanly in order
+            pendingMoveFrame.set(null)
+            txHandler.post {
+                transmitTouchpadFrameNow(frame)
             }
-            if (sentAny) {
-                recordSentPacket()
+        } else {
+            // Single-slot latest-frame coalescing: always deliver the freshest coordinates
+            pendingMoveFrame.set(frame)
+            if (moveTxScheduled.compareAndSet(false, true)) {
+                txHandler.post(moveFlushRunnable)
             }
         }
     }
 
-    /**
-     * Enqueues a Fallback Standard Mouse report when the host is in Mouse Mode (Input Mode 0x00).
-     */
     fun sendFallbackMouseReport(
         leftButton: Boolean,
         rightButton: Boolean,
@@ -493,6 +516,34 @@ class TrackpadHidController(private val context: Context) {
         }
     }
 
+    private fun transmitTouchpadFrameNow(frame: PtpFrame) {
+        val hid = hidDevice ?: return
+        val host = connectedHost ?: return
+        val packets = PtpReportEncoder.encodeTouchpadHybridReports(
+            frame = frame,
+            selectiveReporting = currentSelectiveReporting
+        )
+        var sentAny = false
+        for (payload in packets) {
+            if (hid.sendReport(host, PtpHidDescriptor.REPORT_ID_TOUCHPAD.toInt(), payload)) {
+                sentAny = true
+            }
+        }
+        if (sentAny) {
+            recordSentPacket()
+        }
+    }
+
+    private fun tryAutoReconnectLastHost() {
+        if (autoReconnectAttempted || connectedHost != null) return
+        val settings = settingsStore.loadSettings()
+        if (!settings.autoReconnect) return
+        val lastAddr = settingsStore.loadLastHostAddress() ?: return
+        val match = _state.value.pairedHosts.firstOrNull { it.address == lastAddr } ?: return
+        autoReconnectAttempted = true
+        connectToDevice(match.device)
+    }
+
     private fun registerHidApp(hid: BluetoothHidDevice) {
         val sdp = BluetoothHidDeviceAppSdpSettings(
             SDP_NAME,
@@ -502,7 +553,7 @@ class TrackpadHidController(private val context: Context) {
             PtpHidDescriptor.DESCRIPTOR
         )
 
-        // Use default L2CAP QoS (null, null) for maximum Windows HidBth + Samsung Galaxy compatibility
+        // Default L2CAP QoS (null, null) for maximum Windows HidBth + Samsung Galaxy stability
         val ok = hid.registerApp(sdp, null, null, callbackExecutor, hidCallback)
         Log.i(TAG, "registerApp(descriptor=${PtpHidDescriptor.DESCRIPTOR.size} bytes) -> $ok")
         if (!ok) {

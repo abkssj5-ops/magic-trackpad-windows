@@ -2,14 +2,6 @@ package com.magictrackpad.windows.hid
 
 /**
  * A single finger contact reported in a Windows Precision Touchpad frame.
- *
- * @property contactId Stable 4-bit finger identifier (0..15) across the contact's lifecycle.
- * @property tipSwitch True while the finger is touching the glass; MUST be sent once as false
- *                     on the lift-off frame so Windows recognizes taps and inertial scroll releases.
- * @property confidence True for a valid finger; false tells Windows' native PTP engine to reject
- *                      the contact as an accidental palm/edge touch.
- * @property x Logical X coordinate in [0..PtpHidDescriptor.LOGICAL_MAX_X].
- * @property y Logical Y coordinate in [0..PtpHidDescriptor.LOGICAL_MAX_Y].
  */
 data class PtpContact(
     val contactId: Int,
@@ -20,7 +12,7 @@ data class PtpContact(
 )
 
 /**
- * One atomic multi-touch snapshot transmitted in Parallel Mode over Bluetooth HID.
+ * One atomic multi-touch snapshot transmitted in 2-Contact Hybrid Mode over Bluetooth HID.
  */
 data class PtpFrame(
     val contacts: List<PtpContact>,
@@ -67,12 +59,30 @@ data class SelectiveReportingState(
 }
 
 /**
- * Smoothing preset controlling the One-Euro adaptive low-pass filter.
+ * Smoothing preset controlling the millimeter-domain One-Euro adaptive low-pass filter.
+ *
+ * Parameters are calibrated in physical millimeters (0..130 mm x 0..81.3 mm) rather than
+ * raw 0..4095 integers, eliminating slow-speed capacitive tremor while keeping fast flicks crisp.
  */
-enum class SmoothingLevel(val label: String, val minCutoffHz: Float, val beta: Float) {
-    RAW("Off (Raw)", minCutoffHz = 0f, beta = 0f),
-    CRISP("Crisp (Magic)", minCutoffHz = 6.5f, beta = 0.045f),
-    SILKY("Silky", minCutoffHz = 3.5f, beta = 0.025f)
+enum class SmoothingLevel(
+    val label: String,
+    val minCutoffHz: Float,
+    val beta: Float,
+    val deadbandMm: Float
+) {
+    RAW("Raw", minCutoffHz = 0f, beta = 0f, deadbandMm = 0f),
+    MAGIC("Magic (Balanced)", minCutoffHz = 2.4f, beta = 0.08f, deadbandMm = 0.12f),
+    SILKY("Ultra Silky", minCutoffHz = 1.6f, beta = 0.055f, deadbandMm = 0.18f)
+}
+
+/**
+ * Taptic vibration strength preset calibrated for Android LRA linear motors (e.g., S22 Ultra).
+ */
+enum class HapticIntensity(val label: String, val scale: Float) {
+    OFF("Off", 0f),
+    SUBTLE("Subtle", 0.55f),
+    CRISP("Crisp (Magic)", 0.85f),
+    STRONG("Strong", 1.0f)
 }
 
 /**
@@ -84,18 +94,22 @@ enum class SurfaceTheme(val label: String) {
 }
 
 /**
- * User-configurable runtime settings for the trackpad engine and UI.
+ * User-configurable runtime settings persisted across sessions.
  */
 data class TrackpadSettings(
-    val smoothing: SmoothingLevel = SmoothingLevel.CRISP,
-    val hapticsEnabled: Boolean = true,
+    val smoothing: SmoothingLevel = SmoothingLevel.MAGIC,
+    val hapticIntensity: HapticIntensity = HapticIntensity.CRISP,
+    val tapHapticsEnabled: Boolean = true,
+    val gestureHapticsEnabled: Boolean = true,
+    val scrollDetentsEnabled: Boolean = true,
     val showTouchRipples: Boolean = true,
+    val showActiveBorder: Boolean = true,
     val palmRejectionEnabled: Boolean = true,
-    val edgeGuardPercent: Float = 0.03f,
-    val palmMajorPxThreshold: Float = 175f,
-    val physicalClickZoneHeightFraction: Float = 0.18f,
-    val forcePressEnabled: Boolean = true,
-    val forcePressSizeRatio: Float = 1.65f,
+    val edgeGuardPercent: Float = 0.06f,
+    val palmMajorPxThreshold: Float = 165f,
+    val forcePressEnabled: Boolean = false,
+    val forcePressSizeRatio: Float = 1.95f,
     val surfaceTheme: SurfaceTheme = SurfaceTheme.SPACE_BLACK,
-    val maxReportHz: Int = 120
+    val maxReportHz: Int = 90,
+    val autoReconnect: Boolean = true
 )

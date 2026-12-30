@@ -2,18 +2,20 @@ package com.magictrackpad.windows.touch
 
 import kotlin.math.PI
 import kotlin.math.abs
+import kotlin.math.hypot
 
 /**
- * Velocity-adaptive One-Euro low-pass filter (Casiez et al., CHI 2012).
+ * Velocity-adaptive One-Euro low-pass filter (Casiez et al., CHI 2012)
+ * calibrated for physical millimeter coordinates.
  *
- * Eliminates sub-pixel capacitive micro-jitter during slow precision aiming while
- * dynamically increasing the cutoff frequency during fast flicks and multi-finger
- * swipes so perceived latency remains near zero.
+ * At rest / slow precision pointing, cutoff stays near [minCutoffHz] so capacitive
+ * micro-tremor vanishes. During fast flicks and swipes, cutoff rises proportionally
+ * to speed in mm/s so perceived latency drops to virtually zero.
  */
 class OneEuroFilter1D(
     private val minCutoffHz: Float,
     private val beta: Float,
-    private val dCutoffHz: Float = 1.0f
+    private val dCutoffHz: Float = 1.5f
 ) {
     private var initialized = false
     private var prevValue = 0f
@@ -64,16 +66,57 @@ class OneEuroFilter1D(
 }
 
 /**
- * Paired 2D One-Euro filter dedicated to one finger contact lifecycle.
+ * Paired 2D millimeter-domain One-Euro filter with a resting micro-deadband.
+ *
+ * When a finger rests nearly stationary (within [deadbandMm]), output stays locked
+ * on the resting anchor so cursor precision and tap-to-click never jitter. Once the
+ * finger moves beyond the deadband, filtering resumes seamlessly with no snap/jump.
  */
 class OneEuroFilter2D(
     minCutoffHz: Float,
-    beta: Float
+    beta: Float,
+    private val deadbandMm: Float = 0.12f
 ) {
     private val filterX = OneEuroFilter1D(minCutoffHz, beta)
     private val filterY = OneEuroFilter1D(minCutoffHz, beta)
 
-    fun filter(x: Float, y: Float, timestampSec: Double): Pair<Float, Float> {
-        return filterX.filter(x, timestampSec) to filterY.filter(y, timestampSec)
+    private var hasAnchor = false
+    private var anchorX = 0f
+    private var anchorY = 0f
+    private var moving = false
+
+    fun filter(xMm: Float, yMm: Float, timestampSec: Double): Pair<Float, Float> {
+        val fx = filterX.filter(xMm, timestampSec)
+        val fy = filterY.filter(yMm, timestampSec)
+
+        if (deadbandMm <= 0f) {
+            return fx to fy
+        }
+
+        if (!hasAnchor) {
+            hasAnchor = true
+            anchorX = fx
+            anchorY = fy
+            moving = false
+            return anchorX to anchorY
+        }
+
+        val dist = hypot(fx - anchorX, fy - anchorY)
+        if (!moving) {
+            if (dist < deadbandMm) {
+                return anchorX to anchorY
+            }
+            moving = true
+        } else if (dist < deadbandMm * 0.35f) {
+            // Re-lock anchor gently only when truly stopped
+            anchorX = fx
+            anchorY = fy
+            moving = false
+            return anchorX to anchorY
+        }
+
+        anchorX = fx
+        anchorY = fy
+        return fx to fy
     }
 }

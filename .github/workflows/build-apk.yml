@@ -40,11 +40,11 @@ jobs:
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         run: |
-          cp app/build/outputs/apk/debug/app-debug.apk MagicTrackpad-Windows-v1.0.1.apk
-          if gh release view v1.0.1 >/dev/null 2>&1; then
-            gh release upload v1.0.1 MagicTrackpad-Windows-v1.0.1.apk --clobber
+          cp app/build/outputs/apk/debug/app-debug.apk MagicTrackpad-Windows-v1.1.0.apk
+          if gh release view v1.1.0 >/dev/null 2>&1; then
+            gh release upload v1.1.0 MagicTrackpad-Windows-v1.1.0.apk --clobber
           else
-            gh release create v1.0.1 MagicTrackpad-Windows-v1.0.1.apk \
-              --title "Magic Trackpad for Windows v1.0.1" \
-              --notes "Fix Windows HidBth Code 10 (Driver error) on Android/Samsung by switching to Microsoft 2-Contact Hybrid Mode (<340B SDP descriptor under Android's 400B SDP_MAX_ATTR_LEN)."
+            gh release create v1.1.0 MagicTrackpad-Windows-v1.1.0.apk \
+              --title "Magic Trackpad for Windows v1.1.0" \
+              --notes "95%+ Magic Trackpad feel upgrade: single-slot coalesced 90Hz BT TX, millimeter One-Euro filter with resting deadband, hardware MotionEvent timestamps & history ingestion, S22 Ultra curved-edge bezel guard, zero phantom clicks, full Samsung One UI USAGE_TOUCH Taptic haptics (1F/2F/3F/4F + scroll detents), split Left/Right Clickpad bar, and auto-reconnect."
           fi

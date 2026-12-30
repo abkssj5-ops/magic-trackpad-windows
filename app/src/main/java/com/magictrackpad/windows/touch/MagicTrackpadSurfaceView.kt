@@ -11,16 +11,20 @@ import com.magictrackpad.windows.bluetooth.TrackpadHidController
 import com.magictrackpad.windows.hid.TrackpadSettings
 
 /**
- * Ultra-low-latency native Android View that requests unbuffered touchscreen dispatch
- * directly from the digitizer (bypassing Compose's vsync-batched pointerInput queue)
- * for true 120Hz–240Hz Windows Precision Touchpad smoothness.
+ * Ultra-low-latency native Android View requesting unbuffered touchscreen dispatch
+ * directly from the digitizer IC (bypassing Compose's vsync-batched pointerInput queue).
+ *
+ * Ingests every MotionEvent historical sample using exact hardware event timestamps
+ * into the millimeter-domain One-Euro filter, routes critical transitions vs coalescable
+ * moves to the Bluetooth HID controller, and drives Apple Taptic–style haptics.
  */
 @SuppressLint("ViewConstructor")
 class MagicTrackpadSurfaceView(
     context: Context,
     private val hidController: TrackpadHidController,
     private val hapticEngine: HapticEngine,
-    private val onVisualTouchesChanged: (List<VisualTouchPoint>) -> Unit
+    private val onVisualTouchesChanged: (List<VisualTouchPoint>) -> Unit,
+    private val onGestureHintChanged: (ActiveGestureHint) -> Unit
 ) : View(context) {
 
     private val pipeline = PtpTouchPipeline()
@@ -39,20 +43,23 @@ class MagicTrackpadSurfaceView(
         pipeline.updateSettings(newSettings)
     }
 
-    fun setPhysicalClickButtonDown(down: Boolean) {
-        val nowNanos = SystemClock.elapsedRealtimeNanos()
+    fun setPhysicalClickButtonDown(down: Boolean, rightCorner: Boolean = false) {
+        val nowMs = SystemClock.uptimeMillis()
         if (hidController.isPrecisionTouchpadMode()) {
-            val frame = pipeline.setExternalClickDown(down, nowNanos)
-            if (frame != null) {
-                hidController.sendTouchpadFrame(frame)
+            val result = pipeline.setExternalClickDown(down, rightCorner, nowMs)
+            if (result.frame != null) {
+                hidController.sendTouchpadFrame(result.frame, isCritical = true)
             }
+            playHaptics(result.hapticEvents)
+            onGestureHintChanged(result.gestureHint)
         } else {
-            pipeline.setExternalClickDown(down, nowNanos)
-            hidController.sendFallbackMouseReport(leftButton = down, rightButton = false)
-        }
-
-        if (settings.hapticsEnabled) {
-            if (down) hapticEngine.clickDown() else hapticEngine.clickRelease()
+            val result = pipeline.setExternalClickDown(down, rightCorner, nowMs)
+            hidController.sendFallbackMouseReport(
+                leftButton = down && !rightCorner,
+                rightButton = down && rightCorner
+            )
+            playHaptics(result.hapticEvents)
+            onGestureHintChanged(result.gestureHint)
         }
         onVisualTouchesChanged(pipeline.getVisualPoints(width.toFloat(), height.toFloat()))
     }
@@ -73,14 +80,42 @@ class MagicTrackpadSurfaceView(
             else -> return true
         }
 
+        val w = width.toFloat()
+        val h = height.toFloat()
+        val pointerCount = event.pointerCount
+
+        // Ingest intermediate hardware digitizer samples first for razor-accurate velocity filtering
+        if (kind == PointerEventKind.MOVE && event.historySize > 0) {
+            val histPointers = ArrayList<RawPointer>(pointerCount)
+            for (hIdx in 0 until event.historySize) {
+                histPointers.clear()
+                for (p in 0 until pointerCount) {
+                    histPointers.add(
+                        RawPointer(
+                            pointerId = event.getPointerId(p),
+                            xPx = event.getHistoricalX(p, hIdx),
+                            yPx = event.getHistoricalY(p, hIdx),
+                            touchMajorPx = event.getHistoricalTouchMajor(p, hIdx),
+                            sizeNormalized = event.getHistoricalSize(p, hIdx)
+                        )
+                    )
+                }
+                pipeline.feedHistoricalSample(
+                    pointers = histPointers,
+                    surfaceWidthPx = w,
+                    surfaceHeightPx = h,
+                    eventTimeMs = event.getHistoricalEventTime(hIdx)
+                )
+            }
+        }
+
         val actionIndex = event.actionIndex
-        val actionPointerId = if (actionIndex in 0 until event.pointerCount) {
+        val actionPointerId = if (actionIndex in 0 until pointerCount) {
             event.getPointerId(actionIndex)
         } else {
             -1
         }
 
-        val pointerCount = event.pointerCount
         val pointers = ArrayList<RawPointer>(pointerCount)
         for (i in 0 until pointerCount) {
             pointers.add(
@@ -94,9 +129,7 @@ class MagicTrackpadSurfaceView(
             )
         }
 
-        val timestampNanos = SystemClock.elapsedRealtimeNanos()
-        val w = width.toFloat()
-        val h = height.toFloat()
+        val eventTimeMs = event.eventTime
 
         if (hidController.isPrecisionTouchpadMode()) {
             val result = pipeline.processPtpEvent(
@@ -105,35 +138,28 @@ class MagicTrackpadSurfaceView(
                 pointers = pointers,
                 surfaceWidthPx = w,
                 surfaceHeightPx = h,
-                timestampNanos = timestampNanos
+                eventTimeMs = eventTimeMs
             )
 
             if (result.frame != null) {
-                hidController.sendTouchpadFrame(result.frame)
+                hidController.sendTouchpadFrame(result.frame, isCritical = result.isCritical)
             }
 
-            if (settings.hapticsEnabled) {
-                when (result.clickTransition) {
-                    ClickTransition.DOWN -> hapticEngine.clickDown()
-                    ClickTransition.FORCE_DOWN -> hapticEngine.forceClick()
-                    ClickTransition.RELEASE -> hapticEngine.clickRelease()
-                    ClickTransition.NONE -> Unit
-                }
-            }
+            playHaptics(result.hapticEvents)
+            onGestureHintChanged(result.gestureHint)
         } else {
-            // Keep PTP pipeline updated for ripples even when in Fallback Mouse mode
-            pipeline.processPtpEvent(
+            val result = pipeline.processPtpEvent(
                 kind = kind,
                 actionPointerId = actionPointerId,
                 pointers = pointers,
                 surfaceWidthPx = w,
                 surfaceHeightPx = h,
-                timestampNanos = timestampNanos
+                eventTimeMs = eventTimeMs
             )
             val fallbackEvents = pipeline.processFallbackMouseEvent(
                 kind = kind,
                 pointers = pointers,
-                timestampNanos = timestampNanos
+                eventTimeMs = eventTimeMs
             )
             for (evt in fallbackEvents) {
                 hidController.sendFallbackMouseReport(
@@ -144,6 +170,8 @@ class MagicTrackpadSurfaceView(
                     wheel = evt.wheel
                 )
             }
+            playHaptics(result.hapticEvents)
+            onGestureHintChanged(result.gestureHint)
         }
 
         if (settings.showTouchRipples) {
@@ -153,6 +181,13 @@ class MagicTrackpadSurfaceView(
         }
 
         return true
+    }
+
+    private fun playHaptics(events: List<HapticEvent>) {
+        if (events.isEmpty()) return
+        for (evt in events) {
+            hapticEngine.play(evt, settings.hapticIntensity)
+        }
     }
 
     override fun onDetachedFromWindow() {
