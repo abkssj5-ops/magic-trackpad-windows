@@ -1,0 +1,7 @@
+<resources>
+    <style name="Theme.MagicTrackpadWindows" parent="android:Theme.Material.NoActionBar">
+        <item name="android:windowBackground">#090A0D</item>
+        <item name="android:statusBarColor">#090A0D</item>
+        <item name="android:navigationBarColor">#090A0D</item>
+    </style>
+</resources>
