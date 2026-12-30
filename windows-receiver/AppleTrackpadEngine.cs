@@ -4,29 +4,30 @@ namespace MagicTrackpadReceiver;
 
 public sealed class ReceiverTuning
 {
-    public float PointerSpeed { get; set; } = 1.0f;         // 0.4 .. 2.2
+    public float PointerSpeed { get; set; } = 1.0f;         // 0.3 .. 2.0
     public float ScrollSpeed { get; set; } = 1.0f;          // 0.4 .. 2.2
     public bool NaturalScroll { get; set; } = true;         // macOS natural scroll direction
     public bool ScrollInertia { get; set; } = true;         // macOS exponential momentum decay
-    public bool ThreeFingerDrag { get; set; } = false;      // macOS 3-finger drag vs Windows 3F swipes
+    public bool ThreeFingerDrag { get; set; } = true;       // ON by default: effortless macOS text select & drag
     public bool TapToClick { get; set; } = true;
 }
 
 /// <summary>
-/// Apple Magic Trackpad–grade multi-touch gesture, acceleration, and inertial scroll physics engine.
+/// Laser-accurate Apple Magic Trackpad gesture, pointer acceleration, and inertial scroll engine.
 ///
-/// Consumes 120Hz–240Hz 0.01 mm precision 5-finger frames over wired USB TCP_NODELAY and outputs:
-///  - Apple macOS-inspired non-linear S-curve pointer acceleration with sub-pixel accumulator
-///  - 120Hz pixel-smooth fractional 2-finger scroll + exponential macOS scroll inertia
-///  - 2-finger pinch-to-zoom
-///  - 1-finger tap-to-click, double-tap-and-drag, 2-finger right-click tap
-///  - Optional macOS 3-Finger Drag OR Windows 11 3- & 4-finger desktop/app/task-view gestures
+/// v1.2.1 fixes:
+///  - Smoothed EMA velocity + calibrated 5.5 px/mm base DPI (eliminates erratic acceleration jumps
+///    and Windows double-acceleration overshoot so 1-pixel text cursor targeting is effortless).
+///  - Rock-solid text selection & dragging via ALL 3 methods:
+///      1. Hold bottom Left Click zone with thumb + drag with index finger (zero ACTION_CANCEL!)
+///      2. Authentic macOS 3-Finger Drag (ON by default, with 220 ms reposition grace window!)
+///      3. Double-Tap-and-Hold Drag (320 ms window)
 /// </summary>
 public sealed class AppleTrackpadEngine : IDisposable
 {
     private readonly ReceiverTuning _tuning;
     private readonly object _lock = new();
-    private readonly System.Threading.Timer _inertiaTimer;
+    private readonly System.Threading.Timer _physicsTimer;
 
     // Sub-pixel pointer & scroll accumulators
     private float _ptrAccumX;
@@ -34,6 +35,9 @@ public sealed class AppleTrackpadEngine : IDisposable
     private float _scrollAccumX;
     private float _scrollAccumY;
     private float _pinchAccumMm;
+
+    // Smoothed velocity (mm/s) to eliminate millisecond timestamp quantization jitter
+    private float _smoothedSpeedMmSec;
 
     // Active finger tracking by contactId
     private readonly Dictionary<byte, (float X, float Y)> _prevPositions = new();
@@ -51,12 +55,14 @@ public sealed class AppleTrackpadEngine : IDisposable
 
     // Double-tap-and-drag state
     private long _lastSingleTapUpMs;
+    private bool _doubleTapCandidate;
     private bool _doubleTapDragActive;
 
-    // macOS 3-finger drag state
+    // macOS 3-finger drag state (with 220 ms lift-grace for picking up fingers mid-selection)
     private bool _threeFingerDragHolding;
+    private double _threeFingerReleaseDeadlineSec = -1.0;
 
-    // Physical clickpad state
+    // Physical clickpad state (managed independently from finger cancels!)
     private bool _physLeftHeld;
     private bool _physRightHeld;
 
@@ -64,16 +70,16 @@ public sealed class AppleTrackpadEngine : IDisposable
     private float _inertiaVxMmSec;
     private float _inertiaVyMmSec;
     private bool _inertiaActive;
-    private readonly Stopwatch _inertiaClock = Stopwatch.StartNew();
-    private double _lastInertiaTickSec;
+    private readonly Stopwatch _clock = Stopwatch.StartNew();
+    private double _lastPhysicsTickSec;
 
     public string CurrentGestureLabel { get; private set; } = "Idle";
 
     public AppleTrackpadEngine(ReceiverTuning tuning)
     {
         _tuning = tuning;
-        _lastInertiaTickSec = _inertiaClock.Elapsed.TotalSeconds;
-        _inertiaTimer = new System.Threading.Timer(OnInertiaTick, null, 8, 8);
+        _lastPhysicsTickSec = _clock.Elapsed.TotalSeconds;
+        _physicsTimer = new System.Threading.Timer(OnPhysicsTick, null, 8, 8);
     }
 
     public void ProcessFrame(in WireTouchFrame frame)
@@ -82,24 +88,37 @@ public sealed class AppleTrackpadEngine : IDisposable
         {
             if (frame.Kind == WireEventKind.Heartbeat) return;
 
-            // Physical Clickpad button transitions
+            // Physical Clickpad button transitions ALWAYS apply cleanly (never dropped by touch Cancel)
             HandlePhysicalButtons(frame.LeftButtonDown, frame.RightButtonDown);
+
+            if (frame.Kind == WireEventKind.ClickOnly)
+            {
+                CurrentGestureLabel = _physLeftHeld ? "Click Drag" : (_physRightHeld ? "Right Click" : "Idle");
+                return;
+            }
 
             var active = frame.Contacts.Where(c => c.Confidence && c.TipSwitch).ToArray();
 
             if (frame.Kind == WireEventKind.Cancel)
             {
-                ReleaseActiveDrags();
+                // Release tap/3F drags cleanly, but preserve physical button state controlled by HandlePhysicalButtons
+                ReleaseVirtualDragsOnly();
                 _prevPositions.Clear();
                 StopInertia();
-                CurrentGestureLabel = "Idle";
+                CurrentGestureLabel = _physLeftHeld ? "Click Drag" : "Idle";
                 return;
             }
 
-            // Touching the glass immediately brakes any coasting inertial scroll (just like Apple Magic Trackpad)
+            // Touching glass immediately brakes coasting inertial scroll
             if (active.Length > 0 && _inertiaActive)
             {
                 StopInertia();
+            }
+
+            // Cancel pending 3-finger drag release if user puts 3 fingers back down within 220 ms grace window!
+            if (_threeFingerDragHolding && active.Length >= 3)
+            {
+                _threeFingerReleaseDeadlineSec = -1.0;
             }
 
             if (frame.Kind == WireEventKind.Down || (_prevPositions.Count == 0 && active.Length > 0))
@@ -113,13 +132,23 @@ public sealed class AppleTrackpadEngine : IDisposable
                 _multiSwipeDxMm = 0f;
                 _multiSwipeDyMm = 0f;
                 _prevPinchSpanMm = -1f;
+                _smoothedSpeedMmSec = 0f;
 
-                // Double-tap-and-drag check: second tap landing within 260 ms of a 1-finger tap
-                if (_tuning.TapToClick && active.Length == 1 && (frame.TimestampMs - _lastSingleTapUpMs) <= 260)
+                // Double-tap-and-drag candidate if landing within 320 ms of a clean 1-finger tap
+                if (_tuning.TapToClick && !_physLeftHeld && active.Length == 1 &&
+                    (frame.TimestampMs - _lastSingleTapUpMs) <= 320)
                 {
-                    _doubleTapDragActive = true;
-                    Win32Input.LeftDown();
-                    CurrentGestureLabel = "Tap & Drag";
+                    _doubleTapCandidate = true;
+                }
+                else
+                {
+                    _doubleTapCandidate = false;
+                }
+
+                // If user puts 1 or 2 fingers down while 3-finger drag grace timer is ticking, commit release now
+                if (_threeFingerDragHolding && active.Length < 3)
+                {
+                    CommitThreeFingerDragRelease();
                 }
 
                 SnapshotPositions(active);
@@ -129,6 +158,7 @@ public sealed class AppleTrackpadEngine : IDisposable
             if (active.Length > _sessionMaxFingers)
             {
                 _sessionMaxFingers = active.Length;
+                _doubleTapCandidate = false;
                 if (active.Length >= 2 && _doubleTapDragActive)
                 {
                     _doubleTapDragActive = false;
@@ -136,26 +166,32 @@ public sealed class AppleTrackpadEngine : IDisposable
                 }
             }
 
-            float dtSec = Math.Clamp((frame.TimestampMs - _lastFrameMs) / 1000f, 0.002f, 0.08f);
+            // Use realistic clamped dt so timestamp spikes never distort pointer speed
+            float dtSec = Math.Clamp((frame.TimestampMs - _lastFrameMs) / 1000f, 0.004f, 0.05f);
             _lastFrameMs = frame.TimestampMs;
 
             if (frame.Kind == WireEventKind.Move && active.Length > 0)
             {
-                if (active.Length == 1 && _sessionMaxFingers == 1)
+                if (active.Length == 1 && (_sessionMaxFingers == 1 || _physLeftHeld || _doubleTapDragActive))
                 {
                     ProcessSingleFingerMove(active[0], dtSec);
                 }
-                else if (active.Length == 2)
+                else if (active.Length == 2 && !_physLeftHeld)
                 {
                     ProcessTwoFingerMove(active[0], active[1], dtSec);
                 }
-                else if (active.Length == 3)
+                else if (active.Length == 3 && !_physLeftHeld)
                 {
                     ProcessThreeFingerMove(active, dtSec);
                 }
-                else if (active.Length >= 4)
+                else if (active.Length >= 4 && !_physLeftHeld)
                 {
                     ProcessFourFingerMove(active);
+                }
+                else if (active.Length >= 1 && _physLeftHeld)
+                {
+                    // While physically holding Left Click, track primary moving finger smoothly for dragging/selection
+                    ProcessSingleFingerMove(active[0], dtSec);
                 }
             }
 
@@ -169,19 +205,28 @@ public sealed class AppleTrackpadEngine : IDisposable
                     _doubleTapDragActive = false;
                     Win32Input.LeftUp();
                 }
+                else if (_doubleTapCandidate && durationMs <= 215 && _sessionTotalTravelMm <= 3.5f)
+                {
+                    // Quick second tap without dragging = clean double-click!
+                    Win32Input.LeftClick();
+                    _doubleTapCandidate = false;
+                    _lastSingleTapUpMs = 0;
+                    CurrentGestureLabel = "Double-Click";
+                }
+                _doubleTapCandidate = false;
 
+                // macOS 3-finger drag: start 220 ms reposition grace window instead of dropping instantly!
                 if (_threeFingerDragHolding)
                 {
-                    _threeFingerDragHolding = false;
-                    Win32Input.LeftUp();
+                    _threeFingerReleaseDeadlineSec = _clock.Elapsed.TotalSeconds + 0.22;
                 }
 
                 // Launch macOS inertial scroll if lifting cleanly from a 2-finger flick
-                if (_tuning.ScrollInertia && _sessionMaxFingers == 2 &&
+                if (_tuning.ScrollInertia && _sessionMaxFingers == 2 && !_physLeftHeld &&
                     MathF.Sqrt(_inertiaVxMmSec * _inertiaVxMmSec + _inertiaVyMmSec * _inertiaVyMmSec) > 22f)
                 {
                     _inertiaActive = true;
-                    _lastInertiaTickSec = _inertiaClock.Elapsed.TotalSeconds;
+                    _lastPhysicsTickSec = _clock.Elapsed.TotalSeconds;
                 }
                 else
                 {
@@ -189,7 +234,8 @@ public sealed class AppleTrackpadEngine : IDisposable
                 }
 
                 // Tap-to-Click recognition (1F left click, 2F right click, 3F middle click, 4F notifications)
-                if (_tuning.TapToClick && !_sessionHadPhysicalClick && !_multiSwipeTriggered)
+                if (_tuning.TapToClick && !_sessionHadPhysicalClick && !_physLeftHeld &&
+                    !_multiSwipeTriggered && !_threeFingerDragHolding && CurrentGestureLabel != "Double-Click")
                 {
                     if (_sessionMaxFingers == 1 && durationMs <= 215 && _sessionTotalTravelMm <= 3.5f)
                     {
@@ -202,7 +248,7 @@ public sealed class AppleTrackpadEngine : IDisposable
                         Win32Input.RightClick();
                         CurrentGestureLabel = "2F Right-Click";
                     }
-                    else if (_sessionMaxFingers == 3 && durationMs <= 270 && _sessionTotalTravelMm <= 7.0f)
+                    else if (_sessionMaxFingers == 3 && durationMs <= 260 && _sessionTotalTravelMm <= 6.5f)
                     {
                         Win32Input.MiddleClick();
                         CurrentGestureLabel = "3F Middle-Click";
@@ -216,7 +262,8 @@ public sealed class AppleTrackpadEngine : IDisposable
 
                 _prevPositions.Clear();
                 _prevPinchSpanMm = -1f;
-                if (active.Length == 0)
+                _smoothedSpeedMmSec = 0f;
+                if (active.Length == 0 && !_threeFingerDragHolding && !_physLeftHeld)
                 {
                     CurrentGestureLabel = _inertiaActive ? "Inertial Scroll" : "Idle";
                 }
@@ -235,12 +282,26 @@ public sealed class AppleTrackpadEngine : IDisposable
         float dyMm = c.YMm - prev.Y;
         float distMm = MathF.Sqrt(dxMm * dxMm + dyMm * dyMm);
         _sessionTotalTravelMm += distMm;
-        if (distMm < 0.005f) return;
 
-        // Apple macOS-inspired smooth non-linear S-curve pointer acceleration
-        float speedMmSec = distMm / dtSec;
-        float accelGain = ComputeAppleAccelerationGain(speedMmSec);
-        float pxPerMm = 11.5f * _tuning.PointerSpeed * accelGain;
+        // Promote double-tap candidate to active drag as soon as finger slides > 0.7 mm
+        if (_doubleTapCandidate && !_doubleTapDragActive && _sessionTotalTravelMm >= 0.7f)
+        {
+            _doubleTapDragActive = true;
+            _doubleTapCandidate = false;
+            Win32Input.LeftDown();
+        }
+
+        if (distMm < 0.008f) return;
+
+        // Smooth velocity EMA eliminates 1 ms timestamp quantization spikes so acceleration feels silky & predictable
+        float rawSpeedMmSec = distMm / dtSec;
+        _smoothedSpeedMmSec = _smoothedSpeedMmSec <= 0.01f
+            ? rawSpeedMmSec
+            : (0.28f * rawSpeedMmSec + 0.72f * _smoothedSpeedMmSec);
+
+        // Calibrated 5.6 px/mm base + gentle Apple precision curve (no wild overshoot on Windows!)
+        float accelGain = ComputeCalibratedAppleGain(_smoothedSpeedMmSec);
+        float pxPerMm = 5.6f * _tuning.PointerSpeed * accelGain;
 
         _ptrAccumX += dxMm * pxPerMm;
         _ptrAccumY += dyMm * pxPerMm;
@@ -251,7 +312,9 @@ public sealed class AppleTrackpadEngine : IDisposable
         _ptrAccumY -= moveY;
 
         Win32Input.MoveRelative(moveX, moveY);
-        CurrentGestureLabel = _doubleTapDragActive ? "Tap & Drag" : "1F Pointer";
+        CurrentGestureLabel = _physLeftHeld
+            ? "Click Drag"
+            : (_doubleTapDragActive ? "Tap & Drag" : "1F Pointer");
     }
 
     private void ProcessTwoFingerMove(WireContact a, WireContact b, float dtSec)
@@ -296,10 +359,9 @@ public sealed class AppleTrackpadEngine : IDisposable
         else
         {
             _pinchAccumMm = 0f;
-            // Smooth exponential velocity tracker for macOS inertial scroll on lift
             float instVx = centroidDx / dtSec;
             float instVy = centroidDy / dtSec;
-            const float alpha = 0.42f;
+            const float alpha = 0.35f;
             _inertiaVxMmSec = alpha * instVx + (1f - alpha) * _inertiaVxMmSec;
             _inertiaVyMmSec = alpha * instVy + (1f - alpha) * _inertiaVyMmSec;
 
@@ -316,16 +378,22 @@ public sealed class AppleTrackpadEngine : IDisposable
 
         if (_tuning.ThreeFingerDrag)
         {
-            // Authentic macOS Three-Finger Drag!
-            if (!_threeFingerDragHolding && _sessionTotalTravelMm >= 1.2f)
+            // Authentic macOS Three-Finger Drag (effortless text selection & window dragging!)
+            if (!_threeFingerDragHolding && _sessionTotalTravelMm >= 0.8f)
             {
                 _threeFingerDragHolding = true;
+                _threeFingerReleaseDeadlineSec = -1.0;
                 Win32Input.LeftDown();
             }
-            if (_threeFingerDragHolding && dist > 0.005f)
+            if (_threeFingerDragHolding && dist > 0.008f)
             {
-                float gain = ComputeAppleAccelerationGain(dist / dtSec);
-                float pxPerMm = 11.0f * _tuning.PointerSpeed * gain;
+                float rawSpeed = dist / dtSec;
+                _smoothedSpeedMmSec = _smoothedSpeedMmSec <= 0.01f
+                    ? rawSpeed
+                    : (0.28f * rawSpeed + 0.72f * _smoothedSpeedMmSec);
+
+                float gain = ComputeCalibratedAppleGain(_smoothedSpeedMmSec);
+                float pxPerMm = 5.4f * _tuning.PointerSpeed * gain;
                 _ptrAccumX += dxMm * pxPerMm;
                 _ptrAccumY += dyMm * pxPerMm;
                 int mx = (int)MathF.Truncate(_ptrAccumX);
@@ -338,7 +406,7 @@ public sealed class AppleTrackpadEngine : IDisposable
             return;
         }
 
-        // Standard Windows 11 3-Finger Swipes
+        // Standard Windows 11 3-Finger Swipes (when 3-Finger Drag is toggled OFF)
         if (_multiSwipeTriggered) return;
         _multiSwipeDxMm += dxMm;
         _multiSwipeDyMm += dyMm;
@@ -414,16 +482,22 @@ public sealed class AppleTrackpadEngine : IDisposable
         }
     }
 
-    private void OnInertiaTick(object? state)
+    private void OnPhysicsTick(object? state)
     {
         lock (_lock)
         {
-            if (!_inertiaActive) return;
-            double now = _inertiaClock.Elapsed.TotalSeconds;
-            float dt = (float)Math.Clamp(now - _lastInertiaTickSec, 0.002, 0.03);
-            _lastInertiaTickSec = now;
+            double now = _clock.Elapsed.TotalSeconds;
 
-            // Apple macOS exponential friction decay (tau ≈ 0.27s)
+            // Check macOS 3-finger drag reposition grace timer
+            if (_threeFingerDragHolding && _threeFingerReleaseDeadlineSec > 0 && now >= _threeFingerReleaseDeadlineSec)
+            {
+                CommitThreeFingerDragRelease();
+            }
+
+            if (!_inertiaActive) return;
+            float dt = (float)Math.Clamp(now - _lastPhysicsTickSec, 0.002, 0.03);
+            _lastPhysicsTickSec = now;
+
             float decay = MathF.Exp(-dt / 0.27f);
             _inertiaVxMmSec *= decay;
             _inertiaVyMmSec *= decay;
@@ -432,7 +506,7 @@ public sealed class AppleTrackpadEngine : IDisposable
             if (speed < 3.5f)
             {
                 StopInertia();
-                CurrentGestureLabel = "Idle";
+                if (!_physLeftHeld && !_threeFingerDragHolding) CurrentGestureLabel = "Idle";
                 return;
             }
 
@@ -440,10 +514,18 @@ public sealed class AppleTrackpadEngine : IDisposable
         }
     }
 
+    private void CommitThreeFingerDragRelease()
+    {
+        _threeFingerDragHolding = false;
+        _threeFingerReleaseDeadlineSec = -1.0;
+        Win32Input.LeftUp();
+        CurrentGestureLabel = "Idle";
+    }
+
     private void EmitScrollDeltaMm(float dxMm, float dyMm)
     {
         float dir = _tuning.NaturalScroll ? 1f : -1f;
-        float unitsPerMm = 13.5f * _tuning.ScrollSpeed;
+        float unitsPerMm = 12.5f * _tuning.ScrollSpeed;
 
         _scrollAccumY += dyMm * unitsPerMm * dir;
         _scrollAccumX += dxMm * unitsPerMm * (-dir);
@@ -453,7 +535,6 @@ public sealed class AppleTrackpadEngine : IDisposable
         _scrollAccumY -= wy;
         _scrollAccumX -= wx;
 
-        // Dominant-axis locking prevents accidental diagonal jitter while scrolling straight vertically
         if (MathF.Abs(wy) > MathF.Abs(wx) * 2.5f)
         {
             Win32Input.ScrollVertical(wy);
@@ -469,21 +550,26 @@ public sealed class AppleTrackpadEngine : IDisposable
         }
     }
 
-    private static float ComputeAppleAccelerationGain(float speedMmSec)
+    /// <summary>
+    /// Precision-first Apple curve calibrated for Windows SendInput:
+    ///  - Slow speed (< 20 mm/s): 0.48x sniper precision (easy 1-pixel text cursor placement!)
+    ///  - Medium speed (20..90 mm/s): smooth linear progression to 1.25x
+    ///  - Fast flick (> 90 mm/s): smooth glide up to 2.35x without overshooting targets
+    /// </summary>
+    private static float ComputeCalibratedAppleGain(float speedMmSec)
     {
-        // Authentic macOS-like curve: fine sub-pixel precision below 15 mm/s, smooth glide up to 4.2x
-        if (speedMmSec < 12f) return 0.58f;
-        if (speedMmSec < 60f)
+        if (speedMmSec < 18f) return 0.48f;
+        if (speedMmSec < 85f)
         {
-            float t = (speedMmSec - 12f) / 48f;
-            return 0.58f + t * 1.15f;
+            float t = (speedMmSec - 18f) / 67f;
+            return 0.48f + t * 0.77f;
         }
-        if (speedMmSec < 220f)
+        if (speedMmSec < 240f)
         {
-            float t = (speedMmSec - 60f) / 160f;
-            return 1.73f + t * 1.85f;
+            float t = (speedMmSec - 85f) / 155f;
+            return 1.25f + t * 0.95f;
         }
-        return Math.Min(4.3f, 3.58f + (speedMmSec - 220f) * 0.003f);
+        return Math.Min(2.45f, 2.20f + (speedMmSec - 240f) * 0.0015f);
     }
 
     private (float Dx, float Dy) AverageDeltaMm(WireContact[] contacts)
@@ -516,12 +602,11 @@ public sealed class AppleTrackpadEngine : IDisposable
         }
     }
 
-    private void ReleaseActiveDrags()
+    private void ReleaseVirtualDragsOnly()
     {
+        _doubleTapCandidate = false;
         if (_doubleTapDragActive) { _doubleTapDragActive = false; Win32Input.LeftUp(); }
-        if (_threeFingerDragHolding) { _threeFingerDragHolding = false; Win32Input.LeftUp(); }
-        if (_physLeftHeld) { _physLeftHeld = false; Win32Input.LeftUp(); }
-        if (_physRightHeld) { _physRightHeld = false; Win32Input.RightUp(); }
+        if (_threeFingerDragHolding) CommitThreeFingerDragRelease();
     }
 
     private void SnapshotPositions(WireContact[] active)
@@ -544,10 +629,12 @@ public sealed class AppleTrackpadEngine : IDisposable
 
     public void Dispose()
     {
-        _inertiaTimer.Dispose();
+        _physicsTimer.Dispose();
         lock (_lock)
         {
-            ReleaseActiveDrags();
+            ReleaseVirtualDragsOnly();
+            if (_physLeftHeld) { _physLeftHeld = false; Win32Input.LeftUp(); }
+            if (_physRightHeld) { _physRightHeld = false; Win32Input.RightUp(); }
         }
     }
 }

@@ -69,7 +69,7 @@ public sealed class MainForm : Form
 
         var tipBox = new Label
         {
-            Text = "Fastest 1 ms USB Setup: Plug in USB cable → enable USB Tethering on your S22 Ultra → switch Magic Trackpad app to \"USB 120Hz Turbo\". Auto-connects instantly!",
+            Text = "Select Text & Drag: (1) Slide with 3 fingers (macOS 3-Finger Drag, ON below!), (2) Hold bottom LEFT CLICK with thumb + drag with index finger, or (3) Tap, then tap-and-slide.",
             ForeColor = Color.FromArgb(185, 195, 210),
             BackColor = Color.FromArgb(24, 28, 38),
             Padding = new Padding(10),
@@ -106,7 +106,7 @@ public sealed class MainForm : Form
         // Toggles
         var cbNatural = CreateCheck("macOS Natural Scroll Direction", true, 20, 260, v => _tuning.NaturalScroll = v);
         var cbInertia = CreateCheck("macOS Inertial Scroll Momentum (120Hz)", true, 20, 288, v => _tuning.ScrollInertia = v);
-        var cbThreeDrag = CreateCheck("macOS 3-Finger Drag (replaces 3F app swipes)", false, 20, 316, v => _tuning.ThreeFingerDrag = v);
+        var cbThreeDrag = CreateCheck("macOS 3-Finger Drag (effortless text select & window drag)", true, 20, 316, v => _tuning.ThreeFingerDrag = v);
         var cbTap = CreateCheck("Tap-to-Click & 2-Finger Right-Click Tap", true, 20, 344, v => _tuning.TapToClick = v);
 
         var trayBtn = new Button

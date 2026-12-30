@@ -78,7 +78,6 @@ fun TrackpadScreen(
 ) {
     var visualTouches by remember { mutableStateOf<List<VisualTouchPoint>>(emptyList()) }
     var gestureHint by remember { mutableStateOf(ActiveGestureHint.IDLE) }
-    var surfaceViewRef by remember { mutableStateOf<MagicTrackpadSurfaceView?>(null) }
     var leftClickPressed by remember { mutableStateOf(false) }
     var rightClickPressed by remember { mutableStateOf(false) }
 
@@ -110,7 +109,7 @@ fun TrackpadScreen(
                 .background(glassGradient)
                 .border(1.5.dp, glassBorderColor, RoundedCornerShape(28.dp))
         ) {
-            // Unbuffered high-frequency digitizer surface
+            // Unbuffered high-frequency digitizer surface (handles glass + bottom Clickpad bar in ONE unified touch stream!)
             AndroidView(
                 modifier = Modifier.fillMaxSize(),
                 factory = { ctx ->
@@ -120,10 +119,13 @@ fun TrackpadScreen(
                         usbTurboClient = usbTurboClient,
                         hapticEngine = hapticEngine,
                         onVisualTouchesChanged = { points -> visualTouches = points },
-                        onGestureHintChanged = { hint -> gestureHint = hint }
+                        onGestureHintChanged = { hint -> gestureHint = hint },
+                        onClickBarStateChanged = { left, right ->
+                            leftClickPressed = left
+                            rightClickPressed = right
+                        }
                     ).also {
                         it.applySettings(settings)
-                        surfaceViewRef = it
                     }
                 },
                 update = { view ->
@@ -245,7 +247,7 @@ fun TrackpadScreen(
                 onSettingsClick = onOpenSettingsSheet
             )
 
-            // Ergonomic Split Clickpad Press Bar (Left Click + Right Click with Apple Taptic press/release)
+            // Passive visual Split Clickpad Bar (touches pass straight through to MagicTrackpadSurfaceView for zero ACTION_CANCEL!)
             Row(
                 modifier = Modifier
                     .align(Alignment.BottomCenter)
@@ -261,22 +263,7 @@ fun TrackpadScreen(
                     modifier = Modifier
                         .weight(1.35f)
                         .fillMaxHeight()
-                        .background(if (leftClickPressed) Color(0x444C9AFF) else Color.Transparent)
-                        .pointerInteropFilter { motionEvent ->
-                            when (motionEvent.actionMasked) {
-                                MotionEvent.ACTION_DOWN -> {
-                                    leftClickPressed = true
-                                    surfaceViewRef?.setPhysicalClickButtonDown(down = true, rightCorner = false)
-                                    true
-                                }
-                                MotionEvent.ACTION_UP, MotionEvent.ACTION_CANCEL -> {
-                                    leftClickPressed = false
-                                    surfaceViewRef?.setPhysicalClickButtonDown(down = false, rightCorner = false)
-                                    true
-                                }
-                                else -> true
-                            }
-                        },
+                        .background(if (leftClickPressed) Color(0x444C9AFF) else Color.Transparent),
                     contentAlignment = Alignment.Center
                 ) {
                     Text(
@@ -299,22 +286,7 @@ fun TrackpadScreen(
                     modifier = Modifier
                         .weight(1f)
                         .fillMaxHeight()
-                        .background(if (rightClickPressed) Color(0x444C9AFF) else Color.Transparent)
-                        .pointerInteropFilter { motionEvent ->
-                            when (motionEvent.actionMasked) {
-                                MotionEvent.ACTION_DOWN -> {
-                                    rightClickPressed = true
-                                    surfaceViewRef?.setPhysicalClickButtonDown(down = true, rightCorner = true)
-                                    true
-                                }
-                                MotionEvent.ACTION_UP, MotionEvent.ACTION_CANCEL -> {
-                                    rightClickPressed = false
-                                    surfaceViewRef?.setPhysicalClickButtonDown(down = false, rightCorner = true)
-                                    true
-                                }
-                                else -> true
-                            }
-                        },
+                        .background(if (rightClickPressed) Color(0x444C9AFF) else Color.Transparent),
                     contentAlignment = Alignment.Center
                 ) {
                     Text(

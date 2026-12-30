@@ -14,11 +14,13 @@ import com.magictrackpad.windows.usb.UsbTurboClient
 
 /**
  * Ultra-low-latency native Android View requesting unbuffered touchscreen dispatch
- * directly from the digitizer IC (bypassing Compose's vsync-batched pointerInput queue).
+ * directly from the digitizer IC.
  *
- * Dual-transport routing:
- *  - USB_TURBO: Streams 0.01 mm precision 5-finger frames uncapped (120Hz–240Hz) over wired USB TCP_NODELAY.
- *  - BLUETOOTH_PTP: Streams coalesced 90Hz Windows Precision Touchpad HID frames driverlessly.
+ * v1.2.1 UNIFIED MULTI-TOUCH CLICKPAD ARCHITECTURE:
+ * The bottom LEFT CLICK / RIGHT CLICK press bar is tracked directly inside this SAME View's
+ * MotionEvent stream (not a separate Compose overlay). That means holding Left Click with your
+ * thumb while dragging/selecting text with your index finger NEVER triggers an Android
+ * cross-view ACTION_CANCEL!
  */
 @SuppressLint("ViewConstructor")
 class MagicTrackpadSurfaceView(
@@ -27,11 +29,16 @@ class MagicTrackpadSurfaceView(
     private val usbTurboClient: UsbTurboClient,
     private val hapticEngine: HapticEngine,
     private val onVisualTouchesChanged: (List<VisualTouchPoint>) -> Unit,
-    private val onGestureHintChanged: (ActiveGestureHint) -> Unit
+    private val onGestureHintChanged: (ActiveGestureHint) -> Unit,
+    private val onClickBarStateChanged: (leftPressed: Boolean, rightPressed: Boolean) -> Unit
 ) : View(context) {
 
     private val pipeline = PtpTouchPipeline()
     private var settings = TrackpadSettings()
+
+    // Pointer IDs dedicated to holding the bottom Left / Right Clickpad bar
+    private var leftClickPointerId: Int = -1
+    private var rightClickPointerId: Int = -1
 
     init {
         isClickable = false
@@ -46,28 +53,21 @@ class MagicTrackpadSurfaceView(
         pipeline.updateSettings(newSettings)
     }
 
-    fun setPhysicalClickButtonDown(down: Boolean, rightCorner: Boolean = false) {
-        val nowMs = SystemClock.uptimeMillis()
-        val result = pipeline.setExternalClickDown(down, rightCorner, nowMs)
+    private fun hitTestClickBar(xPx: Float, yPx: Float, w: Float, h: Float): ClickBarZone {
+        val density = resources.displayMetrics.density
+        val barWidthPx = 290f * density
+        val barHeightPx = 44f * density
+        val bottomMarginPx = 6f * density
 
-        if (settings.transportMode == TransportMode.USB_TURBO) {
-            if (result.usbFrame != null) {
-                usbTurboClient.sendTouchFrame(result.usbFrame)
-            }
-        } else if (hidController.isPrecisionTouchpadMode()) {
-            if (result.frame != null) {
-                hidController.sendTouchpadFrame(result.frame, isCritical = true)
-            }
-        } else {
-            hidController.sendFallbackMouseReport(
-                leftButton = down && !rightCorner,
-                rightButton = down && rightCorner
-            )
+        val leftEdge = (w - barWidthPx) * 0.5f
+        val rightEdge = leftEdge + barWidthPx
+        val topEdge = h - bottomMarginPx - barHeightPx
+
+        if (yPx < topEdge || xPx < leftEdge || xPx > rightEdge) {
+            return ClickBarZone.NONE
         }
-
-        playHaptics(result.hapticEvents)
-        onGestureHintChanged(result.gestureHint)
-        onVisualTouchesChanged(pipeline.getVisualPoints(width.toFloat(), height.toFloat()))
+        val splitX = leftEdge + (barWidthPx * 0.575f) // matches 1.35f : 1.0f visual ratio
+        return if (xPx <= splitX) ClickBarZone.LEFT else ClickBarZone.RIGHT
     }
 
     @SuppressLint("ClickableViewAccessibility")
@@ -76,56 +76,78 @@ class MagicTrackpadSurfaceView(
             requestUnbufferedDispatch(event)
         }
 
-        val kind = when (event.actionMasked) {
-            MotionEvent.ACTION_DOWN -> PointerEventKind.DOWN
-            MotionEvent.ACTION_POINTER_DOWN -> PointerEventKind.POINTER_DOWN
-            MotionEvent.ACTION_MOVE -> PointerEventKind.MOVE
-            MotionEvent.ACTION_POINTER_UP -> PointerEventKind.POINTER_UP
-            MotionEvent.ACTION_UP -> PointerEventKind.UP
-            MotionEvent.ACTION_CANCEL -> PointerEventKind.CANCEL
-            else -> return true
-        }
-
         val w = width.toFloat()
         val h = height.toFloat()
-        val pointerCount = event.pointerCount
+        if (w <= 1f || h <= 1f) return true
 
-        if (kind == PointerEventKind.MOVE && event.historySize > 0) {
-            val histPointers = ArrayList<RawPointer>(pointerCount)
-            for (hIdx in 0 until event.historySize) {
-                histPointers.clear()
-                for (p in 0 until pointerCount) {
-                    histPointers.add(
-                        RawPointer(
-                            pointerId = event.getPointerId(p),
-                            xPx = event.getHistoricalX(p, hIdx),
-                            yPx = event.getHistoricalY(p, hIdx),
-                            touchMajorPx = event.getHistoricalTouchMajor(p, hIdx),
-                            sizeNormalized = event.getHistoricalSize(p, hIdx)
-                        )
-                    )
-                }
-                pipeline.feedHistoricalSample(
-                    pointers = histPointers,
-                    surfaceWidthPx = w,
-                    surfaceHeightPx = h,
-                    eventTimeMs = event.getHistoricalEventTime(hIdx)
-                )
-            }
-        }
-
+        val actionMasked = event.actionMasked
         val actionIndex = event.actionIndex
+        val pointerCount = event.pointerCount
         val actionPointerId = if (actionIndex in 0 until pointerCount) {
             event.getPointerId(actionIndex)
         } else {
             -1
         }
+        val eventTimeMs = event.eventTime
 
-        val pointers = ArrayList<RawPointer>(pointerCount)
+        // 1. Intercept pointers landing on or lifting from the integrated bottom Clickpad Bar
+        when (actionMasked) {
+            MotionEvent.ACTION_DOWN, MotionEvent.ACTION_POINTER_DOWN -> {
+                if (actionPointerId != -1) {
+                    val zone = hitTestClickBar(event.getX(actionIndex), event.getY(actionIndex), w, h)
+                    if (zone == ClickBarZone.LEFT && leftClickPointerId == -1) {
+                        leftClickPointerId = actionPointerId
+                        dispatchPhysicalClick(down = true, rightCorner = false, eventTimeMs = eventTimeMs)
+                        return true
+                    } else if (zone == ClickBarZone.RIGHT && rightClickPointerId == -1) {
+                        rightClickPointerId = actionPointerId
+                        dispatchPhysicalClick(down = true, rightCorner = true, eventTimeMs = eventTimeMs)
+                        return true
+                    }
+                }
+            }
+
+            MotionEvent.ACTION_UP, MotionEvent.ACTION_POINTER_UP -> {
+                if (actionPointerId != -1 && actionPointerId == leftClickPointerId) {
+                    leftClickPointerId = -1
+                    dispatchPhysicalClick(down = false, rightCorner = false, eventTimeMs = eventTimeMs)
+                    if (actionMasked == MotionEvent.ACTION_UP && rightClickPointerId != -1) {
+                        rightClickPointerId = -1
+                        dispatchPhysicalClick(down = false, rightCorner = true, eventTimeMs = eventTimeMs)
+                    }
+                    return true
+                }
+                if (actionPointerId != -1 && actionPointerId == rightClickPointerId) {
+                    rightClickPointerId = -1
+                    dispatchPhysicalClick(down = false, rightCorner = true, eventTimeMs = eventTimeMs)
+                    if (actionMasked == MotionEvent.ACTION_UP && leftClickPointerId != -1) {
+                        leftClickPointerId = -1
+                        dispatchPhysicalClick(down = false, rightCorner = false, eventTimeMs = eventTimeMs)
+                    }
+                    return true
+                }
+            }
+
+            MotionEvent.ACTION_CANCEL -> {
+                if (leftClickPointerId != -1) {
+                    leftClickPointerId = -1
+                    dispatchPhysicalClick(down = false, rightCorner = false, eventTimeMs = eventTimeMs)
+                }
+                if (rightClickPointerId != -1) {
+                    rightClickPointerId = -1
+                    dispatchPhysicalClick(down = false, rightCorner = true, eventTimeMs = eventTimeMs)
+                }
+            }
+        }
+
+        // 2. Build filtered glass-surface pointer list (excluding any thumb holding the Clickpad bar)
+        val glassPointers = ArrayList<RawPointer>(pointerCount)
         for (i in 0 until pointerCount) {
-            pointers.add(
+            val pid = event.getPointerId(i)
+            if (pid == leftClickPointerId || pid == rightClickPointerId) continue
+            glassPointers.add(
                 RawPointer(
-                    pointerId = event.getPointerId(i),
+                    pointerId = pid,
                     xPx = event.getX(i),
                     yPx = event.getY(i),
                     touchMajorPx = event.getTouchMajor(i),
@@ -134,11 +156,59 @@ class MagicTrackpadSurfaceView(
             )
         }
 
-        val eventTimeMs = event.eventTime
+        // If only a clickpad thumb is moving (0 glass pointers), nothing for the touch pipeline to do
+        if (glassPointers.isEmpty() && actionMasked != MotionEvent.ACTION_CANCEL) {
+            return true
+        }
+
+        // Remap actionMasked cleanly when a clickpad thumb is simultaneously held
+        val kind = when (actionMasked) {
+            MotionEvent.ACTION_DOWN -> PointerEventKind.DOWN
+            MotionEvent.ACTION_POINTER_DOWN -> {
+                if (glassPointers.size == 1) PointerEventKind.DOWN else PointerEventKind.POINTER_DOWN
+            }
+            MotionEvent.ACTION_MOVE -> PointerEventKind.MOVE
+            MotionEvent.ACTION_POINTER_UP -> {
+                if (glassPointers.size == 1) PointerEventKind.UP else PointerEventKind.POINTER_UP
+            }
+            MotionEvent.ACTION_UP -> PointerEventKind.UP
+            MotionEvent.ACTION_CANCEL -> PointerEventKind.CANCEL
+            else -> return true
+        }
+
+        // Ingest hardware historical samples for glass pointers only
+        if (kind == PointerEventKind.MOVE && event.historySize > 0) {
+            val histPointers = ArrayList<RawPointer>(glassPointers.size)
+            for (hIdx in 0 until event.historySize) {
+                histPointers.clear()
+                for (p in 0 until pointerCount) {
+                    val pid = event.getPointerId(p)
+                    if (pid == leftClickPointerId || pid == rightClickPointerId) continue
+                    histPointers.add(
+                        RawPointer(
+                            pointerId = pid,
+                            xPx = event.getHistoricalX(p, hIdx),
+                            yPx = event.getHistoricalY(p, hIdx),
+                            touchMajorPx = event.getHistoricalTouchMajor(p, hIdx),
+                            sizeNormalized = event.getHistoricalSize(p, hIdx)
+                        )
+                    )
+                }
+                if (histPointers.isNotEmpty()) {
+                    pipeline.feedHistoricalSample(
+                        pointers = histPointers,
+                        surfaceWidthPx = w,
+                        surfaceHeightPx = h,
+                        eventTimeMs = event.getHistoricalEventTime(hIdx)
+                    )
+                }
+            }
+        }
+
         val result = pipeline.processPtpEvent(
             kind = kind,
             actionPointerId = actionPointerId,
-            pointers = pointers,
+            pointers = glassPointers,
             surfaceWidthPx = w,
             surfaceHeightPx = h,
             eventTimeMs = eventTimeMs
@@ -155,13 +225,13 @@ class MagicTrackpadSurfaceView(
         } else {
             val fallbackEvents = pipeline.processFallbackMouseEvent(
                 kind = kind,
-                pointers = pointers,
+                pointers = glassPointers,
                 eventTimeMs = eventTimeMs
             )
             for (evt in fallbackEvents) {
                 hidController.sendFallbackMouseReport(
-                    leftButton = evt.leftButton,
-                    rightButton = evt.rightButton,
+                    leftButton = evt.leftButton || leftClickPointerId != -1,
+                    rightButton = evt.rightButton || rightClickPointerId != -1,
                     deltaX = evt.deltaX,
                     deltaY = evt.deltaY,
                     wheel = evt.wheel
@@ -181,6 +251,30 @@ class MagicTrackpadSurfaceView(
         return true
     }
 
+    private fun dispatchPhysicalClick(down: Boolean, rightCorner: Boolean, eventTimeMs: Long) {
+        onClickBarStateChanged(leftClickPointerId != -1, rightClickPointerId != -1)
+        val result = pipeline.setExternalClickDown(down, rightCorner, eventTimeMs)
+
+        if (settings.transportMode == TransportMode.USB_TURBO) {
+            if (result.usbFrame != null) {
+                usbTurboClient.sendTouchFrame(result.usbFrame)
+            }
+        } else if (hidController.isPrecisionTouchpadMode()) {
+            if (result.frame != null) {
+                hidController.sendTouchpadFrame(result.frame, isCritical = true)
+            }
+        } else {
+            hidController.sendFallbackMouseReport(
+                leftButton = leftClickPointerId != -1,
+                rightButton = rightClickPointerId != -1
+            )
+        }
+
+        playHaptics(result.hapticEvents)
+        onGestureHintChanged(result.gestureHint)
+        onVisualTouchesChanged(pipeline.getVisualPoints(width.toFloat(), height.toFloat()))
+    }
+
     private fun playHaptics(events: List<HapticEvent>) {
         if (events.isEmpty()) return
         for (evt in events) {
@@ -189,7 +283,11 @@ class MagicTrackpadSurfaceView(
     }
 
     override fun onDetachedFromWindow() {
+        leftClickPointerId = -1
+        rightClickPointerId = -1
         pipeline.reset()
         super.onDetachedFromWindow()
     }
+
+    private enum class ClickBarZone { NONE, LEFT, RIGHT }
 }
