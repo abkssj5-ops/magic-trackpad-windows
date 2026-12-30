@@ -92,13 +92,15 @@ class TrackpadHidController(private val context: Context) {
     private val pendingMoveFrame = AtomicReference<PtpFrame?>(null)
     private val moveTxScheduled = AtomicBoolean(false)
 
-    private val moveFlushRunnable = Runnable {
-        moveTxScheduled.set(false)
-        val frame = pendingMoveFrame.getAndSet(null) ?: return@Runnable
-        transmitTouchpadFrameNow(frame)
-        // If another move arrived while transmitting, schedule one clean follow-up
-        if (pendingMoveFrame.get() != null && moveTxScheduled.compareAndSet(false, true)) {
-            txHandler.post(moveFlushRunnable)
+    private val moveFlushRunnable: Runnable = object : Runnable {
+        override fun run() {
+            moveTxScheduled.set(false)
+            val frame = pendingMoveFrame.getAndSet(null) ?: return
+            transmitTouchpadFrameNow(frame)
+            // If another move arrived while transmitting, schedule one clean follow-up
+            if (pendingMoveFrame.get() != null && moveTxScheduled.compareAndSet(false, true)) {
+                txHandler.post(this)
+            }
         }
     }
 
