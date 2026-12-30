@@ -6,14 +6,18 @@ import org.junit.Test
 
 /**
  * Full USB HID 1.11 + Microsoft Windows Precision Touchpad (PTP) descriptor parser test.
- * Verifies exact report bit sizes, balanced collections, required TLCs, and PTPHQA blob size.
+ * Enforces Android's 400-byte SDP_MAX_ATTR_LEN ceiling (< 380 bytes raw descriptor),
+ * balanced collections, exact report sizes, and Microsoft PTP Hybrid Mode packet splitting.
  */
 class PtpHidDescriptorTest {
 
     @Test
-    fun descriptorHasBalancedCollectionsAndExpectedReportSizes() {
+    fun descriptorFitsAndroidSdpAttrLimitAndHasExactReportSizes() {
         val bytes = PtpHidDescriptor.DESCRIPTOR
-        assertTrue("Descriptor must stay comfortably under 512 bytes for BT SDP", bytes.size < 512)
+        assertTrue(
+            "Descriptor (${bytes.size}B) must be < ${PtpHidDescriptor.ANDROID_SAFE_SDP_DESCRIPTOR_MAX_BYTES}B for Android SDP_MAX_ATTR_LEN=400",
+            bytes.size < PtpHidDescriptor.ANDROID_SAFE_SDP_DESCRIPTOR_MAX_BYTES
+        )
 
         var idx = 0
         var depth = 0
@@ -70,7 +74,6 @@ class PtpHidDescriptorTest {
 
         assertEquals("All HID collections must be cleanly closed", 0, depth)
 
-        // Verify byte-exact alignment & sizes for every Input and Feature Report
         assertEquals(
             PtpHidDescriptor.TOUCHPAD_INPUT_REPORT_BYTES * 8,
             inputBitsByReportId[PtpHidDescriptor.REPORT_ID_TOUCHPAD.toInt()]
@@ -105,7 +108,7 @@ class PtpHidDescriptorTest {
     }
 
     @Test
-    fun reportEncoderPacksParallelContactsAndScanTimeCorrectly() {
+    fun hybridEncoderPacksTwoFingersInOneSingle14BytePacket() {
         val frame = PtpFrame(
             contacts = listOf(
                 PtpContact(contactId = 3, tipSwitch = true, confidence = true, x = 2048, y = 1280),
@@ -115,30 +118,57 @@ class PtpHidDescriptorTest {
             buttonDown = true
         )
 
-        val encoded = PtpReportEncoder.encodeTouchpadInputReport(frame)
-        assertEquals(29, encoded.size)
+        val packets = PtpReportEncoder.encodeTouchpadHybridReports(frame)
+        assertEquals(1, packets.size)
+        val encoded = packets[0]
+        assertEquals(14, encoded.size)
 
         // Contact 0: confidence(1) | tipSwitch(2) | id(3 << 4) = 0x33
         assertEquals(0x33.toByte(), encoded[0])
-        assertEquals(0x00.toByte(), encoded[1]) // 2048 = 0x0800 LE
+        assertEquals(0x00.toByte(), encoded[1])
         assertEquals(0x08.toByte(), encoded[2])
-        assertEquals(0x00.toByte(), encoded[3]) // 1280 = 0x0500 LE
+        assertEquals(0x00.toByte(), encoded[3])
         assertEquals(0x05.toByte(), encoded[4])
 
         // Contact 1: confidence(1) | tipSwitch(0) | id(7 << 4) = 0x71
         assertEquals(0x71.toByte(), encoded[5])
-        assertEquals(0xFF.toByte(), encoded[6]) // 4095 = 0x0FFF LE
+        assertEquals(0xFF.toByte(), encoded[6])
         assertEquals(0x0F.toByte(), encoded[7])
-        assertEquals(0x00.toByte(), encoded[8]) // 2560 = 0x0A00 LE
+        assertEquals(0x00.toByte(), encoded[8])
         assertEquals(0x0A.toByte(), encoded[9])
 
         // Scan Time: 0xBEEF LE
-        assertEquals(0xEF.toByte(), encoded[25])
-        assertEquals(0xBE.toByte(), encoded[26])
+        assertEquals(0xEF.toByte(), encoded[10])
+        assertEquals(0xBE.toByte(), encoded[11])
 
         // Contact Count = 2, Button = 1
-        assertEquals(2.toByte(), encoded[27])
-        assertEquals(1.toByte(), encoded[28])
+        assertEquals(2.toByte(), encoded[12])
+        assertEquals(1.toByte(), encoded[13])
+    }
+
+    @Test
+    fun hybridEncoderSplitsFiveFingersAcrossThreePacketsWithZeroContinuationCount() {
+        val contacts = (0 until 5).map { idx ->
+            PtpContact(contactId = idx + 1, tipSwitch = true, confidence = true, x = 500 + idx * 100, y = 1000)
+        }
+        val frame = PtpFrame(contacts = contacts, scanTime100Us = 0x1234, buttonDown = false)
+
+        val packets = PtpReportEncoder.encodeTouchpadHybridReports(frame)
+        assertEquals(3, packets.size)
+
+        // Packet 0: total Contact Count = 5, Scan Time = 0x1234
+        assertEquals(5.toByte(), packets[0][12])
+        assertEquals(0x34.toByte(), packets[0][10])
+        assertEquals(0x12.toByte(), packets[0][11])
+
+        // Packet 1 & Packet 2: continuation Contact Count = 0, identical Scan Time = 0x1234
+        assertEquals(0.toByte(), packets[1][12])
+        assertEquals(0x34.toByte(), packets[1][10])
+        assertEquals(0x12.toByte(), packets[1][11])
+
+        assertEquals(0.toByte(), packets[2][12])
+        assertEquals(0x34.toByte(), packets[2][10])
+        assertEquals(0x12.toByte(), packets[2][11])
     }
 
     @Test
@@ -149,18 +179,18 @@ class PtpHidDescriptorTest {
             buttonDown = true
         )
 
-        val surfaceOff = PtpReportEncoder.encodeTouchpadInputReport(
+        val surfaceOff = PtpReportEncoder.encodeTouchpadHybridReports(
             frame,
             SelectiveReportingState(surfaceEnabled = false, buttonEnabled = true)
-        )
-        assertEquals(0.toByte(), surfaceOff[27])
-        assertEquals(1.toByte(), surfaceOff[28])
+        ).first()
+        assertEquals(0.toByte(), surfaceOff[12])
+        assertEquals(1.toByte(), surfaceOff[13])
 
-        val buttonOff = PtpReportEncoder.encodeTouchpadInputReport(
+        val buttonOff = PtpReportEncoder.encodeTouchpadHybridReports(
             frame,
             SelectiveReportingState(surfaceEnabled = true, buttonEnabled = false)
-        )
-        assertEquals(1.toByte(), buttonOff[27])
-        assertEquals(0.toByte(), buttonOff[28])
+        ).first()
+        assertEquals(1.toByte(), buttonOff[12])
+        assertEquals(0.toByte(), buttonOff[13])
     }
 }

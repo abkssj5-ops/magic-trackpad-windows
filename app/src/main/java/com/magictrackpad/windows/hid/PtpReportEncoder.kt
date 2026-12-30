@@ -1,7 +1,8 @@
 package com.magictrackpad.windows.hid
 
 /**
- * Byte-exact HID report encoder for Windows Precision Touchpad & Fallback Mouse reports.
+ * Byte-exact HID report encoder for Windows Precision Touchpad (2-Contact Hybrid Mode)
+ * and Fallback Standard Mouse reports.
  *
  * IMPORTANT: Android's BluetoothHidDevice.sendReport(device, id, data) and
  * replyReport(device, type, id, data) prepend the Report ID automatically, so every
@@ -10,62 +11,81 @@ package com.magictrackpad.windows.hid
 object PtpReportEncoder {
 
     /**
-     * Encodes a Parallel-Mode Precision Touchpad Input Report (Report ID 1, 29 bytes).
+     * Encodes one logical multi-touch frame into 1..3 Microsoft PTP Hybrid-Mode packets
+     * (Report ID 1, 14 bytes each).
      *
-     * Layout:
-     *  Bytes 0..24: 5 Contact slots * 5 bytes each:
-     *    +0: bit0=Confidence, bit1=TipSwitch, bits2..3=0, bits4..7=ContactID(0..15)
-     *    +1..+2: X (uint16 LE, clamped 0..4095)
-     *    +3..+4: Y (uint16 LE, clamped 0..2560)
-     *  Bytes 25..26: Scan Time (uint16 LE, 100 us ticks, wraps mod 65536)
-     *  Byte 27: Contact Count (0..5)
-     *  Byte 28: Clickpad Button 1 (bit 0)
+     * Microsoft PTP Hybrid Mode Rules:
+     *  - Packet 0 carries up to 2 contacts AND sets Contact Count = total contacts in this frame (0..5).
+     *  - Subsequent continuation packets carry the remaining contacts (2 per packet),
+     *    share the IDENTICAL Scan Time, and MUST set Contact Count = 0.
+     *
+     * Per-packet layout (14 bytes):
+     *  Bytes 0..4:  Contact slot 0 (flags+ID, X uint16 LE, Y uint16 LE)
+     *  Bytes 5..9:  Contact slot 1 (flags+ID, X uint16 LE, Y uint16 LE)
+     *  Bytes 10..11: Scan Time (uint16 LE, 100 us ticks, wraps mod 65536)
+     *  Byte 12:     Contact Count (total on packet 0; 0 on continuation packets)
+     *  Byte 13:     Clickpad Button 1 (bit 0)
      */
-    fun encodeTouchpadInputReport(
+    fun encodeTouchpadHybridReports(
         frame: PtpFrame,
-        selectiveReporting: SelectiveReportingState = SelectiveReportingState(),
-        outBuffer: ByteArray = ByteArray(PtpHidDescriptor.TOUCHPAD_INPUT_REPORT_BYTES)
-    ): ByteArray {
-        require(outBuffer.size == PtpHidDescriptor.TOUCHPAD_INPUT_REPORT_BYTES) {
-            "Expected ${PtpHidDescriptor.TOUCHPAD_INPUT_REPORT_BYTES}-byte buffer, got ${outBuffer.size}"
-        }
-        outBuffer.fill(0)
-
-        val reportedCount = if (selectiveReporting.surfaceEnabled) {
-            frame.contacts.size.coerceAtMost(PtpHidDescriptor.MAX_CONTACTS)
+        selectiveReporting: SelectiveReportingState = SelectiveReportingState()
+    ): List<ByteArray> {
+        val activeContacts = if (selectiveReporting.surfaceEnabled) {
+            frame.contacts.take(PtpHidDescriptor.MAX_CONTACTS)
         } else {
-            0
-        }
-
-        for (i in 0 until reportedCount) {
-            val contact = frame.contacts[i]
-            val offset = i * PtpHidDescriptor.CONTACT_BYTES
-
-            var flags = 0
-            if (contact.confidence) flags = flags or 0x01
-            if (contact.tipSwitch) flags = flags or 0x02
-            flags = flags or ((contact.contactId and 0x0F) shl 4)
-
-            val clampedX = contact.x.coerceIn(0, PtpHidDescriptor.LOGICAL_MAX_X)
-            val clampedY = contact.y.coerceIn(0, PtpHidDescriptor.LOGICAL_MAX_Y)
-
-            outBuffer[offset] = flags.toByte()
-            outBuffer[offset + 1] = (clampedX and 0xFF).toByte()
-            outBuffer[offset + 2] = ((clampedX ushr 8) and 0xFF).toByte()
-            outBuffer[offset + 3] = (clampedY and 0xFF).toByte()
-            outBuffer[offset + 4] = ((clampedY ushr 8) and 0xFF).toByte()
+            emptyList()
         }
 
         val scanTime = frame.scanTime100Us and 0xFFFF
-        outBuffer[25] = (scanTime and 0xFF).toByte()
-        outBuffer[26] = ((scanTime ushr 8) and 0xFF).toByte()
+        val buttonByte: Byte = if (selectiveReporting.buttonEnabled && frame.buttonDown) 0x01 else 0x00
 
-        outBuffer[27] = reportedCount.toByte()
+        if (activeContacts.isEmpty()) {
+            val packet = ByteArray(PtpHidDescriptor.TOUCHPAD_INPUT_REPORT_BYTES)
+            packet[10] = (scanTime and 0xFF).toByte()
+            packet[11] = ((scanTime ushr 8) and 0xFF).toByte()
+            packet[12] = 0
+            packet[13] = buttonByte
+            return listOf(packet)
+        }
 
-        val buttonByte = if (selectiveReporting.buttonEnabled && frame.buttonDown) 0x01 else 0x00
-        outBuffer[28] = buttonByte.toByte()
+        val slotsPerPacket = PtpHidDescriptor.CONTACTS_PER_REPORT
+        val packetCount = (activeContacts.size + slotsPerPacket - 1) / slotsPerPacket
+        val packets = ArrayList<ByteArray>(packetCount)
 
-        return outBuffer
+        for (packetIdx in 0 until packetCount) {
+            val packet = ByteArray(PtpHidDescriptor.TOUCHPAD_INPUT_REPORT_BYTES)
+            val start = packetIdx * slotsPerPacket
+            val end = (start + slotsPerPacket).coerceAtMost(activeContacts.size)
+
+            for (i in start until end) {
+                val contact = activeContacts[i]
+                val slotOffset = (i - start) * PtpHidDescriptor.CONTACT_BYTES
+
+                var flags = 0
+                if (contact.confidence) flags = flags or 0x01
+                if (contact.tipSwitch) flags = flags or 0x02
+                flags = flags or ((contact.contactId and 0x0F) shl 4)
+
+                val clampedX = contact.x.coerceIn(0, PtpHidDescriptor.LOGICAL_MAX_X)
+                val clampedY = contact.y.coerceIn(0, PtpHidDescriptor.LOGICAL_MAX_Y)
+
+                packet[slotOffset] = flags.toByte()
+                packet[slotOffset + 1] = (clampedX and 0xFF).toByte()
+                packet[slotOffset + 2] = ((clampedX ushr 8) and 0xFF).toByte()
+                packet[slotOffset + 3] = (clampedY and 0xFF).toByte()
+                packet[slotOffset + 4] = ((clampedY ushr 8) and 0xFF).toByte()
+            }
+
+            packet[10] = (scanTime and 0xFF).toByte()
+            packet[11] = ((scanTime ushr 8) and 0xFF).toByte()
+            // Hybrid mode invariant: total count in first packet only; 0 in continuation packets
+            packet[12] = if (packetIdx == 0) activeContacts.size.toByte() else 0
+            packet[13] = buttonByte
+
+            packets.add(packet)
+        }
+
+        return packets
     }
 
     /**

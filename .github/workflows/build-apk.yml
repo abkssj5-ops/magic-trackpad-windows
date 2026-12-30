@@ -40,11 +40,11 @@ jobs:
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         run: |
-          cp app/build/outputs/apk/debug/app-debug.apk MagicTrackpad-Windows-v1.0.0.apk
-          if gh release view v1.0.0 >/dev/null 2>&1; then
-            gh release upload v1.0.0 MagicTrackpad-Windows-v1.0.0.apk --clobber
+          cp app/build/outputs/apk/debug/app-debug.apk MagicTrackpad-Windows-v1.0.1.apk
+          if gh release view v1.0.1 >/dev/null 2>&1; then
+            gh release upload v1.0.1 MagicTrackpad-Windows-v1.0.1.apk --clobber
           else
-            gh release create v1.0.0 MagicTrackpad-Windows-v1.0.0.apk \
-              --title "Magic Trackpad for Windows v1.0.0" \
-              --notes "Native driverless Bluetooth HID Windows Precision Touchpad for Android 13+ (90Hz/120Hz+)."
+            gh release create v1.0.1 MagicTrackpad-Windows-v1.0.1.apk \
+              --title "Magic Trackpad for Windows v1.0.1" \
+              --notes "Fix Windows HidBth Code 10 (Driver error) on Android/Samsung by switching to Microsoft 2-Contact Hybrid Mode (<340B SDP descriptor under Android's 400B SDP_MAX_ATTR_LEN)."
           fi

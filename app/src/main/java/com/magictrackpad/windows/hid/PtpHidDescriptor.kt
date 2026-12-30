@@ -1,12 +1,21 @@
 package com.magictrackpad.windows.hid
 
 /**
- * Microsoft Windows Precision Touchpad (PTP) HID Report Descriptor.
+ * Microsoft Windows Precision Touchpad (PTP) HID Report Descriptor — 2-Contact Hybrid Mode.
  *
- * Implements the three Top-Level Collections (TLCs) required for native,
- * driverless Windows 10/11 Precision Touchpad enumeration over Bluetooth Classic HID:
+ * CRITICAL ANDROID BLUETOOTH CONSTRAINT:
+ * Android's AOSP Bluedroid/Fluoride stack defines `#define SDP_MAX_ATTR_LEN 400` in bt_target.h.
+ * Any HID Report Descriptor exceeding ~385 bytes (after SDP sequence framing) is truncated or
+ * rejected by Android's SDP server, causing Windows HidBth.sys to fail with Code 10 (0xC0000001).
+ *
+ * By implementing Microsoft's official **2-Contact Hybrid Mode** (2 Finger Logical Collections
+ * per input report, supporting up to 5 simultaneous fingers via Contact Count + continuation
+ * packets), this descriptor stays ~335 bytes (comfortably under 400 bytes) while keeping 1-finger
+ * pointing and 2-finger scroll/pinch-zoom in a single 14-byte Bluetooth HID packet.
+ *
+ * Implements all three required Top-Level Collections (TLCs):
  *  1. Digitizer / Touch Pad (0x0D / 0x05):
- *     - Report ID 1 (Input): Parallel-mode 5-contact multi-touch frame (29 bytes payload)
+ *     - Report ID 1 (Input): Hybrid-mode 2-contact frame (14 bytes payload)
  *     - Report ID 2 (Feature): Device Capabilities — Contact Count Max (5) + Pad Type (Clickpad = 0)
  *     - Report ID 3 (Feature): PTPHQA 256-byte Device Certification Status blob (Page 0xFF00, Usage 0xC5)
  *  2. Digitizer / Configuration (0x0D / 0x0E):
@@ -14,11 +23,6 @@ package com.magictrackpad.windows.hid
  *     - Report ID 5 (Feature): Selective Reporting (Surface Switch + Button Switch)
  *  3. Generic Desktop / Mouse (0x01 / 0x02):
  *     - Report ID 6 (Input): Standard 3-button + X/Y/Wheel relative mouse fallback (4 bytes payload)
- *
- * Physical surface geometry:
- *  - X: Logical 0..4095 mapped to 0..130.0 mm (31.50 counts/mm ≈ 800 DPI)
- *  - Y: Logical 0..2560 mapped to 0..81.3 mm  (31.49 counts/mm ≈ 800 DPI)
- *  - Equal X/Y physical DPI guarantees circular gestures and 1:1 tracking geometry on Windows.
  */
 object PtpHidDescriptor {
 
@@ -30,41 +34,42 @@ object PtpHidDescriptor {
     const val REPORT_ID_SELECTIVE_REPORTING: Byte = 0x05
     const val REPORT_ID_MOUSE: Byte = 0x06
 
-    // Touchpad geometry & protocol limits
+    // Touchpad geometry & Hybrid Mode limits
+    const val CONTACTS_PER_REPORT: Int = 2
     const val MAX_CONTACTS: Int = 5
     const val PAD_TYPE_CLICKPAD: Byte = 0x00 // Depressible clickpad (Apple Magic Trackpad style)
 
     const val LOGICAL_MAX_X: Int = 4095 // 0x0FFF
     const val LOGICAL_MAX_Y: Int = 2560 // 0x0A00
 
-    // Units: SI Linear cm with exponent -2 => 0.01 cm = 0.1 mm per unit
+    // Units: SI Linear cm with exponent -2 => 0.01 cm = 0.1 mm per unit (~800 DPI equal X/Y)
     const val PHYSICAL_MAX_X_TENTH_MM: Int = 1300 // 130.0 mm (0x0514)
     const val PHYSICAL_MAX_Y_TENTH_MM: Int = 813  // 81.3 mm  (0x032D)
 
     // Payload sizes (EXCLUDING Report ID byte — Android BluetoothHidDevice prepends the ID)
     const val CONTACT_BYTES: Int = 5
-    const val TOUCHPAD_INPUT_REPORT_BYTES: Int = (MAX_CONTACTS * CONTACT_BYTES) + 2 + 1 + 1 // 29 bytes
+    const val TOUCHPAD_INPUT_REPORT_BYTES: Int = (CONTACTS_PER_REPORT * CONTACT_BYTES) + 2 + 1 + 1 // 14 bytes
     const val CAPABILITIES_FEATURE_REPORT_BYTES: Int = 2
     const val PTPHQA_FEATURE_REPORT_BYTES: Int = 256
     const val INPUT_MODE_FEATURE_REPORT_BYTES: Int = 1
     const val SELECTIVE_REPORTING_FEATURE_REPORT_BYTES: Int = 1
     const val MOUSE_INPUT_REPORT_BYTES: Int = 4
 
+    // Android AOSP bt_target.h SDP_MAX_ATTR_LEN is 400 bytes; keep raw descriptor safely under 380
+    const val ANDROID_SAFE_SDP_DESCRIPTOR_MAX_BYTES: Int = 380
+
     // Windows Precision Touchpad Input Mode values (Usage 0x52)
     const val INPUT_MODE_MOUSE: Byte = 0x00
     const val INPUT_MODE_PTP: Byte = 0x03
 
     /**
-     * Emits one 5-byte Finger Logical Collection:
+     * Emits one 5-byte Finger Logical Collection with clean unit/physical global state:
      *  Byte 0: [bit0: Confidence] [bit1: Tip Switch] [bits2..3: Const Pad] [bits4..7: Contact ID 0..15]
      *  Bytes 1..2: X (uint16 LE, 0..4095 -> 0..130.0 mm)
      *  Bytes 3..4: Y (uint16 LE, 0..2560 -> 0..81.3 mm)
-     *
-     * Global items LOGICAL_MINIMUM(0), PHYSICAL_MINIMUM(0), UNIT_EXPONENT(-2), and UNIT(0x11)
-     * are initialized once on slot 0 to keep the full Bluetooth SDP descriptor comfortably under 512 bytes.
      */
-    private fun fingerCollectionBytes(initGlobals: Boolean): IntArray {
-        val list = ArrayList<Int>(64)
+    private fun fingerCollectionBytes(firstSlot: Boolean): IntArray {
+        val list = ArrayList<Int>(72)
         fun add(vararg b: Int) {
             for (v in b) list.add(v)
         }
@@ -75,14 +80,18 @@ object PtpHidDescriptor {
             0xA1, 0x02              // COLLECTION (Logical)
         )
 
-        if (initGlobals) {
+        if (firstSlot) {
             add(
                 0x15, 0x00,         //   LOGICAL_MINIMUM (0)
                 0x35, 0x00          //   PHYSICAL_MINIMUM (0)
             )
         } else {
-            // Clear physical scaling on dimensionless flags/ID fields
-            add(0x45, 0x00)         //   PHYSICAL_MAXIMUM (0)
+            // Reset unit and physical scaling so Confidence/TipSwitch/ContactID stay dimensionless
+            add(
+                0x55, 0x00,         //   UNIT_EXPONENT (0)
+                0x65, 0x00,         //   UNIT (None)
+                0x45, 0x00          //   PHYSICAL_MAXIMUM (0)
+            )
         }
 
         add(
@@ -105,19 +114,10 @@ object PtpHidDescriptor {
             0x81, 0x02,             //   INPUT (Data,Var,Abs)
 
             // X and Y coordinates in 0.1 mm physical units (SI Linear cm, exponent -2)
-            0x05, 0x01              //   USAGE_PAGE (Generic Desktop)
-        )
-
-        if (initGlobals) {
-            add(
-                0x55, 0x0E,         //   UNIT_EXPONENT (-2)
-                0x65, 0x11          //   UNIT (SI Lin: cm)
-            )
-        }
-
-        add(
-            // REPORT_COUNT is already 1 from Contact Identifier
-            0x75, 0x10,             //   REPORT_SIZE (16)
+            0x05, 0x01,             //   USAGE_PAGE (Generic Desktop)
+            0x55, 0x0E,             //   UNIT_EXPONENT (-2)
+            0x65, 0x11,             //   UNIT (SI Lin: cm)
+            0x75, 0x10,             //   REPORT_SIZE (16)  (REPORT_COUNT=1 still active)
 
             // X: Logical 0..4095 (0x0FFF), Physical 0..1300 (0x0514 = 130.0 mm)
             0x26, 0xFF, 0x0F,       //   LOGICAL_MAXIMUM (4095)
@@ -140,7 +140,7 @@ object PtpHidDescriptor {
     val DESCRIPTOR: ByteArray = buildDescriptor()
 
     private fun buildDescriptor(): ByteArray {
-        val out = ArrayList<Byte>(512)
+        val out = ArrayList<Byte>(384)
         fun emit(vararg bytes: Int) {
             for (b in bytes) out.add((b and 0xFF).toByte())
         }
@@ -149,63 +149,58 @@ object PtpHidDescriptor {
         // TLC 1: Windows Precision Touchpad (Digitizer Page 0x0D, Usage 0x05)
         // =========================================================================
         emit(
-            0x05, 0x0D,         // USAGE_PAGE (Digitizers)
-            0x09, 0x05,         // USAGE (Touch Pad)
-            0xA1, 0x01,         // COLLECTION (Application)
-            0x85, REPORT_ID_TOUCHPAD.toInt() // REPORT_ID (1)
+            0x05, 0x0D,                         // USAGE_PAGE (Digitizers)
+            0x09, 0x05,                         // USAGE (Touch Pad)
+            0xA1, 0x01,                         // COLLECTION (Application)
+            0x85, REPORT_ID_TOUCHPAD.toInt()    // REPORT_ID (1)
         )
 
-        // 5 Parallel-mode Finger Logical Collections (5 * 5 = 25 bytes)
-        for (slot in 0 until MAX_CONTACTS) {
-            emit(*fingerCollectionBytes(initGlobals = slot == 0))
+        // 2 Hybrid-mode Finger Logical Collections (2 * 5 = 10 bytes)
+        for (slot in 0 until CONTACTS_PER_REPORT) {
+            emit(*fingerCollectionBytes(firstSlot = slot == 0))
         }
 
         // Scan Time (2 bytes, uint16 LE, 100-microsecond ticks: 10^-4 seconds)
         emit(
-            0x05, 0x0D,                     // USAGE_PAGE (Digitizers)
-            0x55, 0x0C,                     // UNIT_EXPONENT (-4)
-            0x66, 0x01, 0x10,               // UNIT (SI Time: s)
-            0x15, 0x00,                     // LOGICAL_MINIMUM (0)
-            0x35, 0x00,                     // PHYSICAL_MINIMUM (0)
-            0x47, 0xFF, 0xFF, 0x00, 0x00,   // PHYSICAL_MAXIMUM (65535)
-            0x27, 0xFF, 0xFF, 0x00, 0x00,   // LOGICAL_MAXIMUM (65535)
-            0x75, 0x10,                     // REPORT_SIZE (16)
-            0x95, 0x01,                     // REPORT_COUNT (1)
-            0x09, 0x56,                     // USAGE (Scan Time)
-            0x81, 0x02                      // INPUT (Data,Var,Abs)
+            0x05, 0x0D,                         // USAGE_PAGE (Digitizers)
+            0x55, 0x0C,                         // UNIT_EXPONENT (-4)
+            0x66, 0x01, 0x10,                   // UNIT (SI Time: s)
+            0x47, 0xFF, 0xFF, 0x00, 0x00,       // PHYSICAL_MAXIMUM (65535)
+            0x27, 0xFF, 0xFF, 0x00, 0x00,       // LOGICAL_MAXIMUM (65535)
+            0x75, 0x10,                         // REPORT_SIZE (16)
+            0x95, 0x01,                         // REPORT_COUNT (1)
+            0x09, 0x56,                         // USAGE (Scan Time)
+            0x81, 0x02                          // INPUT (Data,Var,Abs)
         )
 
-        // Contact Count (1 byte, 0..5)
+        // Contact Count (1 byte: total active contacts on 1st hybrid packet, 0 on continuations)
         emit(
-            0x55, 0x00,                     // UNIT_EXPONENT (0)
-            0x65, 0x00,                     // UNIT (None)
-            0x45, 0x00,                     // PHYSICAL_MAXIMUM (0)
-            0x25, MAX_CONTACTS,             // LOGICAL_MAXIMUM (5)
-            0x75, 0x08,                     // REPORT_SIZE (8)
-            0x95, 0x01,                     // REPORT_COUNT (1)
-            0x09, 0x54,                     // USAGE (Contact Count)
-            0x81, 0x02                      // INPUT (Data,Var,Abs)
+            0x55, 0x00,                         // UNIT_EXPONENT (0)
+            0x65, 0x00,                         // UNIT (None)
+            0x45, 0x00,                         // PHYSICAL_MAXIMUM (0)
+            0x25, MAX_CONTACTS,                 // LOGICAL_MAXIMUM (5)
+            0x75, 0x08,                         // REPORT_SIZE (8)
+            0x09, 0x54,                         // USAGE (Contact Count)
+            0x81, 0x02                          // INPUT (Data,Var,Abs)
         )
 
         // Clickpad Integrated Button 1 (1 bit) + 7 bits padding = 1 byte
         emit(
-            0x05, 0x09,                     // USAGE_PAGE (Button)
-            0x09, 0x01,                     // USAGE (Button 1)
-            0x25, 0x01,                     // LOGICAL_MAXIMUM (1)
-            0x75, 0x01,                     // REPORT_SIZE (1)
-            0x95, 0x01,                     // REPORT_COUNT (1)
-            0x81, 0x02,                     // INPUT (Data,Var,Abs)
-            0x95, 0x07,                     // REPORT_COUNT (7)
-            0x81, 0x03                      // INPUT (Cnst,Var,Abs)
+            0x05, 0x09,                         // USAGE_PAGE (Button)
+            0x09, 0x01,                         // USAGE (Button 1)
+            0x25, 0x01,                         // LOGICAL_MAXIMUM (1)
+            0x75, 0x01,                         // REPORT_SIZE (1)
+            0x81, 0x02,                         // INPUT (Data,Var,Abs) (REPORT_COUNT=1 still active)
+            0x95, 0x07,                         // REPORT_COUNT (7)
+            0x81, 0x03                          // INPUT (Cnst,Var,Abs)
         )
 
-        // Feature Report 2: Device Capabilities (Contact Count Maximum + Pad Type)
+        // Feature Report 2: Device Capabilities (Contact Count Maximum = 5, Pad Type = Clickpad 0)
         emit(
             0x05, 0x0D,                         // USAGE_PAGE (Digitizers)
             0x85, REPORT_ID_CAPABILITIES.toInt(), // REPORT_ID (2)
             0x09, 0x55,                         // USAGE (Contact Count Maximum)
             0x09, 0x59,                         // USAGE (Pad Type)
-            0x15, 0x00,                         // LOGICAL_MINIMUM (0)
             0x25, 0x0F,                         // LOGICAL_MAXIMUM (15)
             0x75, 0x08,                         // REPORT_SIZE (8)
             0x95, 0x02,                         // REPORT_COUNT (2)
@@ -217,7 +212,6 @@ object PtpHidDescriptor {
             0x06, 0x00, 0xFF,                   // USAGE_PAGE (Vendor Defined 0xFF00)
             0x85, REPORT_ID_PTPHQA.toInt(),     // REPORT_ID (3)
             0x09, 0xC5,                         // USAGE (Vendor Usage 0xC5 — PTPHQA)
-            0x15, 0x00,                         // LOGICAL_MINIMUM (0)
             0x26, 0xFF, 0x00,                   // LOGICAL_MAXIMUM (255)
             0x75, 0x08,                         // REPORT_SIZE (8)
             0x96, 0x00, 0x01,                   // REPORT_COUNT (256)
@@ -238,7 +232,6 @@ object PtpHidDescriptor {
             0x09, 0x22,                                 //   USAGE (Finger)
             0xA1, 0x02,                                 //   COLLECTION (Logical)
             0x09, 0x52,                                 //     USAGE (Input Mode)
-            0x15, 0x00,                                 //     LOGICAL_MINIMUM (0)
             0x25, 0x0A,                                 //     LOGICAL_MAXIMUM (10)
             0x75, 0x08,                                 //     REPORT_SIZE (8)
             0x95, 0x01,                                 //     REPORT_COUNT (1)
@@ -251,7 +244,6 @@ object PtpHidDescriptor {
             0xA1, 0x02,                                 //   COLLECTION (Logical)
             0x09, 0x57,                                 //     USAGE (Surface Switch)
             0x09, 0x58,                                 //     USAGE (Button Switch)
-            0x15, 0x00,                                 //     LOGICAL_MINIMUM (0)
             0x25, 0x01,                                 //     LOGICAL_MAXIMUM (1)
             0x75, 0x01,                                 //     REPORT_SIZE (1)
             0x95, 0x02,                                 //     REPORT_COUNT (2)
@@ -266,33 +258,32 @@ object PtpHidDescriptor {
         // TLC 3: Standard Relative Mouse Fallback (Generic Desktop 0x01 / 0x02)
         // =========================================================================
         emit(
-            0x05, 0x01,                     // USAGE_PAGE (Generic Desktop)
-            0x09, 0x02,                     // USAGE (Mouse)
-            0xA1, 0x01,                     // COLLECTION (Application)
-            0x85, REPORT_ID_MOUSE.toInt(),  //   REPORT_ID (6)
-            0x09, 0x01,                     //   USAGE (Pointer)
-            0xA1, 0x00,                     //   COLLECTION (Physical)
-            0x05, 0x09,                     //     USAGE_PAGE (Button)
-            0x19, 0x01,                     //     USAGE_MINIMUM (Button 1)
-            0x29, 0x03,                     //     USAGE_MAXIMUM (Button 3)
-            0x15, 0x00,                     //     LOGICAL_MINIMUM (0)
-            0x25, 0x01,                     //     LOGICAL_MAXIMUM (1)
-            0x75, 0x01,                     //     REPORT_SIZE (1)
-            0x95, 0x03,                     //     REPORT_COUNT (3)
-            0x81, 0x02,                     //     INPUT (Data,Var,Abs)
-            0x95, 0x05,                     //     REPORT_COUNT (5)
-            0x81, 0x03,                     //     INPUT (Cnst,Var,Abs)
-            0x05, 0x01,                     //     USAGE_PAGE (Generic Desktop)
-            0x09, 0x30,                     //     USAGE (X)
-            0x09, 0x31,                     //     USAGE (Y)
-            0x09, 0x38,                     //     USAGE (Wheel)
-            0x15, 0x81,                     //     LOGICAL_MINIMUM (-127)
-            0x25, 0x7F,                     //     LOGICAL_MAXIMUM (127)
-            0x75, 0x08,                     //     REPORT_SIZE (8)
-            0x95, 0x03,                     //     REPORT_COUNT (3)
-            0x81, 0x06,                     //     INPUT (Data,Var,Rel)
-            0xC0,                           //   END_COLLECTION (Physical)
-            0xC0                            // END_COLLECTION (Mouse TLC)
+            0x05, 0x01,                         // USAGE_PAGE (Generic Desktop)
+            0x09, 0x02,                         // USAGE (Mouse)
+            0xA1, 0x01,                         // COLLECTION (Application)
+            0x85, REPORT_ID_MOUSE.toInt(),      //   REPORT_ID (6)
+            0x09, 0x01,                         //   USAGE (Pointer)
+            0xA1, 0x00,                         //   COLLECTION (Physical)
+            0x05, 0x09,                         //     USAGE_PAGE (Button)
+            0x19, 0x01,                         //     USAGE_MINIMUM (Button 1)
+            0x29, 0x03,                         //     USAGE_MAXIMUM (Button 3)
+            0x25, 0x01,                         //     LOGICAL_MAXIMUM (1)
+            0x75, 0x01,                         //     REPORT_SIZE (1)
+            0x95, 0x03,                         //     REPORT_COUNT (3)
+            0x81, 0x02,                         //     INPUT (Data,Var,Abs)
+            0x95, 0x05,                         //     REPORT_COUNT (5)
+            0x81, 0x03,                         //     INPUT (Cnst,Var,Abs)
+            0x05, 0x01,                         //     USAGE_PAGE (Generic Desktop)
+            0x09, 0x30,                         //     USAGE (X)
+            0x09, 0x31,                         //     USAGE (Y)
+            0x09, 0x38,                         //     USAGE (Wheel)
+            0x15, 0x81,                         //     LOGICAL_MINIMUM (-127)
+            0x25, 0x7F,                         //     LOGICAL_MAXIMUM (127)
+            0x75, 0x08,                         //     REPORT_SIZE (8)
+            0x95, 0x03,                         //     REPORT_COUNT (3)
+            0x81, 0x06,                         //     INPUT (Data,Var,Rel)
+            0xC0,                               //   END_COLLECTION (Physical)
+            0xC0                                // END_COLLECTION (Mouse TLC)
         )
 
         return out.toByteArray()
@@ -300,10 +291,6 @@ object PtpHidDescriptor {
 
     /**
      * Standard 256-byte default PTPHQA Device Certification Status blob.
-     *
-     * On Windows 10 and Windows 11, reporting a cryptographically signed blob is optional,
-     * but exposing the 256-byte Usage 0xC5 feature report and returning a 256-byte response
-     * is mandatory for the Windows HID Precision Touchpad stack to activate full multi-touch mode.
      */
     val PTPHQA_CERTIFICATION_BLOB: ByteArray = ByteArray(PTPHQA_FEATURE_REPORT_BYTES).apply {
         val header = intArrayOf(

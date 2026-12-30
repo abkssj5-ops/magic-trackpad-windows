@@ -97,8 +97,7 @@ class TrackpadHidController(private val context: Context) {
     @Volatile
     private var currentSelectiveReporting: SelectiveReportingState = SelectiveReportingState()
 
-    // Reusable buffers confined to txThread for zero GC pressure at 120Hz
-    private val touchpadTxBuffer = ByteArray(PtpHidDescriptor.TOUCHPAD_INPUT_REPORT_BYTES)
+    // Reusable mouse buffer confined to txThread
     private val mouseTxBuffer = ByteArray(PtpHidDescriptor.MOUSE_INPUT_REPORT_BYTES)
 
     // Report-rate telemetry
@@ -442,18 +441,24 @@ class TrackpadHidController(private val context: Context) {
     fun isConnected(): Boolean = connectedHost != null && hidDevice != null
 
     /**
-     * Enqueues a Windows Precision Touchpad multi-touch frame on the urgent HID TX thread.
+     * Enqueues a Windows Precision Touchpad multi-touch frame (1..3 Hybrid Mode packets)
+     * on the urgent HID TX thread.
      */
     fun sendTouchpadFrame(frame: PtpFrame) {
         val hid = hidDevice ?: return
         val host = connectedHost ?: return
         txHandler.post {
-            val payload = PtpReportEncoder.encodeTouchpadInputReport(
+            val packets = PtpReportEncoder.encodeTouchpadHybridReports(
                 frame = frame,
-                selectiveReporting = currentSelectiveReporting,
-                outBuffer = touchpadTxBuffer
+                selectiveReporting = currentSelectiveReporting
             )
-            if (hid.sendReport(host, PtpHidDescriptor.REPORT_ID_TOUCHPAD.toInt(), payload)) {
+            var sentAny = false
+            for (payload in packets) {
+                if (hid.sendReport(host, PtpHidDescriptor.REPORT_ID_TOUCHPAD.toInt(), payload)) {
+                    sentAny = true
+                }
+            }
+            if (sentAny) {
                 recordSentPacket()
             }
         }
@@ -497,29 +502,15 @@ class TrackpadHidController(private val context: Context) {
             PtpHidDescriptor.DESCRIPTOR
         )
 
-        // Low-latency QoS hint (~8 ms = 125 Hz polling target)
-        val outQos = BluetoothHidDeviceAppQosSettings(
-            BluetoothHidDeviceAppQosSettings.SERVICE_BEST_EFFORT,
-            800,
-            9,
-            0,
-            8000,
-            BluetoothHidDeviceAppQosSettings.MAX
-        )
-
-        val ok = hid.registerApp(sdp, null, outQos, callbackExecutor, hidCallback)
+        // Use default L2CAP QoS (null, null) for maximum Windows HidBth + Samsung Galaxy compatibility
+        val ok = hid.registerApp(sdp, null, null, callbackExecutor, hidCallback)
         Log.i(TAG, "registerApp(descriptor=${PtpHidDescriptor.DESCRIPTOR.size} bytes) -> $ok")
         if (!ok) {
-            // Fallback without custom QoS in case an OEM Bluetooth stack rejects QoS parameters
-            val retryOk = hid.registerApp(sdp, null, null, callbackExecutor, hidCallback)
-            Log.w(TAG, "registerApp fallback (no QoS) -> $retryOk")
-            if (!retryOk) {
-                _state.update {
-                    it.copy(
-                        stage = HidConnectionStage.IDLE,
-                        lastStatusMessage = "Failed to register Bluetooth HID app on this device"
-                    )
-                }
+            _state.update {
+                it.copy(
+                    stage = HidConnectionStage.IDLE,
+                    lastStatusMessage = "Failed to register Bluetooth HID app on this device"
+                )
             }
         }
     }
